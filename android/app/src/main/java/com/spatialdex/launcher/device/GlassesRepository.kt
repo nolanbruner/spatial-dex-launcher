@@ -1,0 +1,216 @@
+package com.spatialdex.launcher.device
+
+import android.content.Context
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import com.spatialdex.launcher.BuildConfig
+import com.spatialdex.launcher.domain.BrightnessLevel
+import com.spatialdex.launcher.domain.ConnectionPhase
+import com.spatialdex.launcher.domain.GlassesConnection
+import com.spatialdex.launcher.domain.HeadPoseSnapshot
+import com.spatialdex.launcher.domain.PoseSource
+import com.spatialdex.launcher.device.usb.UsbGlassesMonitor
+import com.spatialdex.launcher.device.viture.VitureGlassesBridge
+import com.spatialdex.launcher.device.viture.VitureResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class GlassesRepository(
+    context: Context,
+    private val scope: CoroutineScope,
+) : UsbGlassesMonitor.Listener {
+
+    private val usb = UsbGlassesMonitor(context.applicationContext)
+    private var usbConnection: UsbDeviceConnection? = null
+    private var poseJob: Job? = null
+
+    private val _connection = MutableStateFlow(GlassesConnection())
+    val connection: StateFlow<GlassesConnection> = _connection.asStateFlow()
+
+    private val _pose = MutableStateFlow(HeadPoseSnapshot.Stale)
+    val pose: StateFlow<HeadPoseSnapshot> = _pose.asStateFlow()
+
+    private val _brightness = MutableStateFlow(BrightnessLevel())
+    val brightness: StateFlow<BrightnessLevel> = _brightness.asStateFlow()
+
+    private val useMock = BuildConfig.USE_MOCK_IMU
+
+    fun start() {
+        if (useMock) {
+            startMockSession()
+            return
+        }
+        usb.setListener(this)
+        usb.start()
+        updateConnection { it.copy(usbAttached = usb.usbAttached.value) }
+        usb.findVitureDevice()?.let { onDeviceAttached(it) }
+    }
+
+    fun stop() {
+        poseJob?.cancel()
+        teardownSdk()
+        usb.stop()
+    }
+
+    /** Activity pause: release IMU stream while keeping the SDK handle open. */
+    fun pauseImuForActivity() {
+        poseJob?.cancel()
+        poseJob = null
+        scope.launch(Dispatchers.IO) { VitureGlassesBridge.closeImuPoseStream() }
+    }
+
+    /** Activity resume: reopen IMU and polling when session is ready. */
+    fun resumeImuForActivity() {
+        if (!_connection.value.isReady) return
+        if (poseJob?.isActive == true) return
+        scope.launch(Dispatchers.IO) {
+            if (!useMock) VitureGlassesBridge.openImuPoseStream()
+            startPosePolling()
+        }
+    }
+
+    fun setDisplayAvailable(available: Boolean) {
+        updateConnection { it.copy(displayAvailable = available) }
+    }
+
+    fun requestUsbPermission() {
+        usb.findVitureDevice()?.let { usb.requestPermission(it) }
+    }
+
+    fun setBrightness(level: Int) {
+        val clamped = level.coerceIn(0, 8)
+        _brightness.value = BrightnessLevel(clamped, pending = true)
+        scope.launch(Dispatchers.IO) {
+            VitureGlassesBridge.setBrightness(clamped)
+            _brightness.value = BrightnessLevel(clamped, pending = false)
+        }
+    }
+
+    fun refreshBrightness() {
+        scope.launch(Dispatchers.IO) {
+            val b = VitureGlassesBridge.getBrightness()
+            if (b >= 0) _brightness.value = BrightnessLevel(b.coerceIn(0, 8))
+        }
+    }
+
+    fun recenterDof() {
+        scope.launch(Dispatchers.IO) { VitureGlassesBridge.recenterDof() }
+    }
+
+    override fun onDeviceAttached(device: UsbDevice) {
+        updateConnection {
+            it.copy(
+                usbAttached = true,
+                productId = device.productId,
+                connectionPhase = ConnectionPhase.AwaitingPermission,
+            )
+        }
+        usb.requestPermission(device)
+    }
+
+    override fun onDeviceDetached(device: UsbDevice) {
+        teardownSdk()
+        updateConnection {
+            GlassesConnection(
+                usbAttached = false,
+                connectionPhase = ConnectionPhase.Disconnected,
+                displayAvailable = it.displayAvailable,
+            )
+        }
+        _pose.value = HeadPoseSnapshot.Stale
+    }
+
+    override fun onPermissionGranted(device: UsbDevice, conn: UsbDeviceConnection) {
+        usbConnection = conn
+        updateConnection {
+            it.copy(permissionGranted = true, connectionPhase = ConnectionPhase.Opening)
+        }
+        scope.launch(Dispatchers.IO) { openSdk(device, conn) }
+    }
+
+    override fun onPermissionDenied(device: UsbDevice) {
+        updateConnection { it.copy(connectionPhase = ConnectionPhase.Error, permissionGranted = false) }
+    }
+
+    private suspend fun openSdk(device: UsbDevice, conn: UsbDeviceConnection) {
+        val fd = conn.fileDescriptor
+        if (!VitureGlassesBridge.create(device.productId, fd)) {
+            updateConnection { it.copy(connectionPhase = ConnectionPhase.Error) }
+            return
+        }
+        if (VitureGlassesBridge.initialize() !is VitureResult.Success) {
+            updateConnection { it.copy(connectionPhase = ConnectionPhase.Error) }
+            return
+        }
+        if (VitureGlassesBridge.start() !is VitureResult.Success) {
+            updateConnection { it.copy(connectionPhase = ConnectionPhase.Error) }
+            return
+        }
+        VitureGlassesBridge.elevateImuThreadPriority()
+        VitureGlassesBridge.openImuPoseStream()
+        refreshBrightness()
+        updateConnection {
+            it.copy(sdkHandleAlive = true, connectionPhase = ConnectionPhase.Ready)
+        }
+        startPosePolling()
+    }
+
+    private fun startMockSession() {
+        updateConnection {
+            it.copy(
+                sdkHandleAlive = true,
+                connectionPhase = ConnectionPhase.Ready,
+                usbAttached = false,
+                permissionGranted = false,
+            )
+        }
+        VitureGlassesBridge.create(0, 0)
+        VitureGlassesBridge.start()
+        startPosePolling()
+    }
+
+    private fun startPosePolling() {
+        poseJob?.cancel()
+        poseJob = scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                val raw = VitureGlassesBridge.readPose(useMock)
+                val now = System.nanoTime()
+                val staleMs = (now - raw.timestampNs) / 1_000_000
+                val snapshot =
+                    if (_connection.value.isReady && staleMs > 100 && !useMock) {
+                        raw.copy(source = PoseSource.Stale)
+                    } else {
+                        raw
+                    }
+                _pose.value = snapshot
+                delay(8)
+            }
+        }
+    }
+
+    private fun teardownSdk() {
+        poseJob?.cancel()
+        scope.launch(Dispatchers.IO) {
+            VitureGlassesBridge.closeImuPoseStream()
+            VitureGlassesBridge.stop()
+            VitureGlassesBridge.shutdown()
+            VitureGlassesBridge.destroy()
+            usbConnection?.close()
+            usbConnection = null
+        }
+        updateConnection {
+            it.copy(sdkHandleAlive = false, permissionGranted = false, connectionPhase = ConnectionPhase.Disconnected)
+        }
+    }
+
+    private inline fun updateConnection(transform: (GlassesConnection) -> GlassesConnection) {
+        _connection.value = transform(_connection.value)
+    }
+}

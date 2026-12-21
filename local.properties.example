@@ -1,0 +1,4 @@
+# Copy to local.properties (gitignored). Windows paths use forward slashes or escaped backslashes.
+
+sdk.dir=E\:\\Android\\Sdk
+viture.sdk.dir=E\:\\VitureGen2Sdk

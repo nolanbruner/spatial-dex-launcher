@@ -1,0 +1,12 @@
+﻿---
+description: Core architecture rules for S23 + VITURE Pro 2 Spatial Launcher
+globs: **/*.kt, **/*.cpp, **/*.h, **/*.kts, **/CMakeLists.txt
+alwaysApply: false
+---
+- Target ABI: `arm64-v8a` ONLY in Gradle (`abiFilters += listOf("arm64-v8a")`) and CMake. Never build x86/x86_64 or suggest Android Emulator images.
+- Windows Storage Offload: Assume `ANDROID_HOME` is `E:\Android\Sdk` and `GRADLE_USER_HOME` is `E:\GradleCache`. Keep C: drive footprint minimal.
+- 3D Rendering: Use Google Filament (`filament-android` and `filament-utils-android`) for the 3D spatial scene, skybox, and curved window meshes. Never write raw OpenGL ES shader boilerplate manually.
+- 2D UI & HUD: Use Jetpack Compose with Material 3 (`androidx.compose.material3`) rendered onto off-screen `SurfaceTexture`s for all launcher docks, settings HUDs, and S23 phone trackpad controls.
+- Zero-Copy Video & App Surfaces: Bind Android `VirtualDisplay` and `Media3 ExoPlayer` outputs directly to Filament `Stream` / `Texture` objects backed by `SurfaceTexture` (`GL_TEXTURE_EXTERNAL_OES`).
+- VITURE SDK Isolation: Wrap `libglasses.so` behind a clean JNI interface with compile-time mock IMU replay support, elevate the USB IMU thread ID (`xr_device_provider_get_thread_id`), and cleanly release `UsbDeviceConnection` handles on lifecycle teardown.
+- Privilege Boundary: Keep Shizuku `VirtualDisplay` app launching and `displayId`-targeted Bluetooth mouse/keyboard input injection isolated in dedicated `shizuku` and `input` packages.
