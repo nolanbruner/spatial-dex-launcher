@@ -35,6 +35,12 @@ void on_mock_pose(const float data[7], uint64_t ts) {
 static XRDeviceProviderHandle g_handle = nullptr;
 
 void on_imu_pose(float* data, uint64_t ts) {
+    if (ts == 0) {
+        ts = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
     g_pose.update(data, ts);
 }
 

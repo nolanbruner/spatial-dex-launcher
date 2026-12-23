@@ -12,12 +12,13 @@ data class ViewReferenceFrame(
             offsetRollDeg = -pose.rollDeg,
         )
 
-    fun apply(pose: HeadPoseSnapshot): HeadPoseSnapshot =
-        pose.copy(
-            yawDeg = pose.yawDeg + offsetYawDeg,
-            pitchDeg = pose.pitchDeg + offsetPitchDeg,
-            rollDeg = pose.rollDeg + offsetRollDeg,
-        )
+    fun apply(pose: HeadPoseSnapshot): HeadPoseSnapshot {
+        val roll = pose.rollDeg + offsetRollDeg
+        val pitch = pose.pitchDeg + offsetPitchDeg
+        val yaw = pose.yawDeg + offsetYawDeg
+        return HeadPoseSnapshot.quaternionFromEulerDeg(roll, pitch, yaw)
+            .copy(timestampNs = pose.timestampNs, source = pose.source)
+    }
 
     /** Yaw/pitch offsets for camera compensation (degrees). */
     fun cameraYawPitch(): Pair<Float, Float> =

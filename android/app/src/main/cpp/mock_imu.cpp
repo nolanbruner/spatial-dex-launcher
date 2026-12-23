@@ -22,7 +22,19 @@ static void mock_loop() {
         float yaw = static_cast<float>(15.0 * std::sin(t * 0.7));
         float pitch = static_cast<float>(10.0 * std::sin(t * 0.5));
         float roll = static_cast<float>(5.0 * std::sin(t * 0.9));
-        float data[7] = {roll, pitch, yaw, 1.f, 0.f, 0.f, 0.f};
+        const double rd = roll * M_PI / 180.0;
+        const double pd = pitch * M_PI / 180.0;
+        const double yd = yaw * M_PI / 180.0;
+        const double cr = std::cos(rd * 0.5), sr = std::sin(rd * 0.5);
+        const double cp = std::cos(pd * 0.5), sp = std::sin(pd * 0.5);
+        const double cy = std::cos(yd * 0.5), sy = std::sin(yd * 0.5);
+        float data[7] = {
+            roll, pitch, yaw,
+            static_cast<float>(cr * cp * cy + sr * sp * sy),
+            static_cast<float>(sr * cp * cy - cr * sp * sy),
+            static_cast<float>(cr * sp * cy + sr * cp * sy),
+            static_cast<float>(cr * cp * sy - sr * sp * cy),
+        };
         auto ts = std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count();

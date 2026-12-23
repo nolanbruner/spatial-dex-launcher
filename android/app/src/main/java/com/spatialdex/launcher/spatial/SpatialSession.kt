@@ -2,13 +2,15 @@ package com.spatialdex.launcher.spatial
 
 import android.app.Activity
 import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.Display
 import com.spatialdex.launcher.device.GlassesRepository
 import com.spatialdex.launcher.domain.ViewReferenceFrame
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -26,17 +28,21 @@ class SpatialSession(
     val viewReference: StateFlow<ViewReferenceFrame> = _viewReference.asStateFlow()
 
     private var presentation: SpatialPresentation? = null
+    private var presentationDisplayId: Int = Display.INVALID_DISPLAY
     private var imuPausedForActivity = false
+    private var activityResumed = false
 
     fun start() {
-        displayManager.registerDisplayListener(this, null)
+        displayManager.registerDisplayListener(this, Handler(Looper.getMainLooper()))
         refreshDisplay()
-        combine(repository.connection, repository.pose) { conn, _ -> conn }
+        repository.connection
             .onEach { conn ->
-                if (conn.isReady && conn.displayAvailable) {
-                    showPresentation()
-                } else {
-                    dismissPresentation()
+                activity.runOnUiThread {
+                    if (conn.isReady && conn.displayAvailable) {
+                        showPresentation()
+                    } else {
+                        dismissPresentation()
+                    }
                 }
             }
             .launchIn(scope)
@@ -48,6 +54,7 @@ class SpatialSession(
     }
 
     fun onResume() {
+        activityResumed = true
         repository.start()
         if (imuPausedForActivity) {
             repository.resumeImuForActivity()
@@ -57,12 +64,11 @@ class SpatialSession(
         val conn = repository.connection.value
         if (conn.isReady && conn.displayAvailable) {
             showPresentation()
-        } else {
-            presentation?.show()
         }
     }
 
     fun onPause() {
+        activityResumed = false
         dismissPresentation()
         repository.pauseImuForActivity()
         imuPausedForActivity = true
@@ -76,29 +82,78 @@ class SpatialSession(
     private fun refreshDisplay() {
         val available = DisplayDiscovery.hasSecondaryDisplay(activity)
         repository.setDisplayAvailable(available)
+        syncPresentationToDisplay()
     }
 
+    /** Re-bind Presentation when HDMI display id changes (e.g. 21 → 22) while USB stays up. */
+    private fun syncPresentationToDisplay() {
+        if (!canPresent()) return
+        val conn = repository.connection.value
+        if (!conn.isReady || !conn.displayAvailable) return
+        val targetId = DisplayDiscovery.findPresentationDisplay(activity)?.displayId
+        if (targetId != null && targetId != presentationDisplayId) {
+            Log.i(TAG, "secondary display id $presentationDisplayId -> $targetId; re-showing presentation")
+        }
+        activity.runOnUiThread { showPresentation() }
+    }
+
+    private fun canPresent(): Boolean =
+        activityResumed && !activity.isFinishing && !activity.isDestroyed
+
     private fun showPresentation() {
-        if (presentation?.isShowing == true) return
+        if (!canPresent()) return
         val display: Display = DisplayDiscovery.findPresentationDisplay(activity) ?: return
-        presentation = SpatialPresentation(
-            activity,
-            display,
-            poseProvider = { repository.pose.value },
-            viewReference = { _viewReference.value },
-        ).also { it.show() }
+        if (presentation?.isShowing == true && presentationDisplayId == display.displayId) return
+        dismissPresentation()
+        presentationDisplayId = display.displayId
+        val pres =
+            SpatialPresentation(
+                activity,
+                display,
+                poseProvider = { repository.pose.value },
+                viewReference = { _viewReference.value },
+            )
+        presentation = pres
+        try {
+            pres.show()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Presentation.show failed on display ${display.displayId}", t)
+            presentation = null
+            presentationDisplayId = Display.INVALID_DISPLAY
+        }
     }
 
     private fun dismissPresentation() {
-        presentation?.pauseRendering()
-        presentation?.dismiss()
+        val pres = presentation ?: return
         presentation = null
+        presentationDisplayId = Display.INVALID_DISPLAY
+        try {
+            pres.pauseRendering()
+            pres.dismiss()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Presentation.dismiss failed", t)
+        }
     }
 
-    override fun onDisplayAdded(displayId: Int) = refreshDisplay()
-    override fun onDisplayRemoved(displayId: Int) {
+    override fun onDisplayAdded(displayId: Int) {
+        Log.i(TAG, "display added id=$displayId")
         refreshDisplay()
-        dismissPresentation()
     }
-    override fun onDisplayChanged(displayId: Int) = refreshDisplay()
+
+    override fun onDisplayRemoved(displayId: Int) {
+        Log.i(TAG, "display removed id=$displayId (presentation was $presentationDisplayId)")
+        if (displayId == presentationDisplayId) {
+            dismissPresentation()
+        }
+        refreshDisplay()
+    }
+
+    override fun onDisplayChanged(displayId: Int) {
+        Log.i(TAG, "display changed id=$displayId")
+        refreshDisplay()
+    }
+
+    companion object {
+        private const val TAG = "SpatialSession"
+    }
 }
