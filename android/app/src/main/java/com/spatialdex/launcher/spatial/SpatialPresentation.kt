@@ -2,20 +2,13 @@ package com.spatialdex.launcher.spatial
 
 import android.app.Presentation
 import android.content.Context
-import android.graphics.Color
-import android.graphics.PixelFormat
 import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import android.view.View
 import android.view.WindowManager
-import android.widget.FrameLayout
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
 import com.spatialdex.launcher.domain.ViewReferenceFrame
 
@@ -44,40 +37,12 @@ class SpatialPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window?.apply {
-            setBackgroundDrawableResource(android.R.color.black)
-            addFlags(
-                WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            )
-            WindowCompat.setDecorFitsSystemWindows(this, false)
-            WindowInsetsControllerCompat(this, decorView).apply {
-                hide(WindowInsetsCompat.Type.systemBars())
-                systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
-        }
-        val root =
-            FrameLayout(context).apply {
-                setBackgroundColor(Color.BLACK)
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
-        surfaceView =
-            SurfaceView(context).apply {
-                setBackgroundColor(Color.BLACK)
-                setZOrderMediaOverlay(false)
-            }
-        root.addView(
-            surfaceView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
+        window?.addFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
         )
-        setContentView(root)
-        surfaceView.holder.setFormat(PixelFormat.OPAQUE)
+        surfaceView = SurfaceView(context)
+        setContentView(surfaceView)
         surfaceView.holder.addCallback(this)
         Log.i(TAG, "Presentation on display id=${presentationDisplay.displayId} name=${presentationDisplay.name}")
     }
@@ -96,7 +61,13 @@ class SpatialPresentation(
             if (generationAtPost != renderGeneration || !isShowing) return@post
             try {
                 if (filamentScene == null) {
-                    filamentScene = FilamentScene(surfaceView, poseProvider, viewReference)
+                    filamentScene =
+                        FilamentScene(
+                            surfaceView,
+                            presentationDisplay,
+                            poseProvider,
+                            viewReference,
+                        )
                     startFrameLoop()
                 }
                 filamentScene?.onSurfaceResize(width, height)

@@ -1,5 +1,6 @@
 package com.spatialdex.launcher.spatial
 
+import android.view.Display
 import android.view.Surface
 import android.view.SurfaceView
 import com.google.android.filament.Box
@@ -33,9 +34,14 @@ import kotlin.math.sin
  */
 class FilamentScene(
     private val surfaceView: SurfaceView,
+    private val presentationDisplay: Display,
     private val poseProvider: () -> HeadPoseSnapshot,
     private val viewReference: () -> ViewReferenceFrame,
 ) {
+    init {
+        FilamentInit.ensureLoaded()
+    }
+
     val engine: Engine = Engine.create()
     private val renderer: Renderer = engine.createRenderer()
     val scene: Scene = engine.createScene()
@@ -65,8 +71,7 @@ class FilamentScene(
     private var swapChain: SwapChain? = null
 
     init {
-        FilamentInit.ensureLoaded()
-        scene.skybox = Skybox.Builder().color(0.02f, 0.025f, 0.04f, 1f).build(engine)
+        scene.skybox = Skybox.Builder().color(0.12f, 0.14f, 0.22f, 1f).build(engine)
         camera.setLensProjection(45.0, 16.0 / 9.0, 0.1, 50.0)
         buildCurvedPanel()
     }
@@ -231,7 +236,7 @@ class FilamentScene(
         override fun onNativeWindowChanged(surface: Surface) {
             swapChain?.let { engine.destroySwapChain(it) }
             swapChain = engine.createSwapChain(surface)
-            displayHelper.attach(renderer, surfaceView.display)
+            displayHelper.attach(renderer, presentationDisplay)
         }
 
         override fun onDetachedFromSurface() {
