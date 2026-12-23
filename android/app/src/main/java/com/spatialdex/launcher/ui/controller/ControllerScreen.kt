@@ -15,12 +15,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.spatialdex.launcher.domain.ConnectionPhase
+import androidx.compose.ui.platform.LocalContext
+import com.spatialdex.launcher.spatial.DisplayDiscovery
 
 @Composable
 fun ControllerScreen(viewModel: ControllerViewModel) {
+    val context = LocalContext.current
     val conn by viewModel.connection.collectAsState()
     val pose by viewModel.pose.collectAsState()
     val brightness by viewModel.brightness.collectAsState()
+    val targetDisplay = DisplayDiscovery.findPresentationDisplay(context)
 
     Column(
         modifier = Modifier
@@ -31,8 +35,28 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
         Text("Spatial DeX — Milestone 1", style = MaterialTheme.typography.headlineSmall)
         Text("USB: ${conn.connectionPhase}  attached=${conn.usbAttached}  sdk=${conn.sdkHandleAlive}")
         Text("Display: ${if (conn.displayAvailable) "available" else "unavailable"}")
+        Text(
+            "Displays: ${DisplayDiscovery.summarizeDisplays(context)}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (conn.isReady && conn.displayAvailable && targetDisplay != null) {
+            Text(
+                "Spatial output targets display ${targetDisplay.displayId} " +
+                    "(${targetDisplay.name}, not id=0). Launch from the S23 screen. " +
+                    "If Samsung asks to open DeX, tap Cancel — DeX can steal HDMI and crash spatial mode. " +
+                    "Prefer DeX off; keep this app in the foreground on the phone. " +
+                    "Faint app icons in a corner are usually Samsung/VITURE phone mirroring—not this scene.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (!conn.displayAvailable && conn.isReady) {
+            Text(
+                "No secondary display — raise brightness; enable VITURE video/mirror mode.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (!conn.displayAvailable && conn.connectionPhase != ConnectionPhase.Disconnected) {
-            Text("Glasses display not detected on Presentation path.")
+            Text("No Presentation display — spatial panel will not render in glasses.")
         }
         Text(
             "roll ${"%.1f".format(pose.rollDeg)}°  pitch ${"%.1f".format(pose.pitchDeg)}°  " +

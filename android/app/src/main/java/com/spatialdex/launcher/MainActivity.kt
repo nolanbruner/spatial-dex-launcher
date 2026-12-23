@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import com.spatialdex.launcher.device.GlassesRepository
+import com.spatialdex.launcher.spatial.FilamentInit
 import com.spatialdex.launcher.spatial.SpatialSession
 import com.spatialdex.launcher.ui.controller.ControllerScreen
 import com.spatialdex.launcher.ui.controller.ControllerViewModel
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        FilamentInit.ensureLoaded()
         super.onCreate(savedInstanceState)
         spatialSession.start()
         setContent {

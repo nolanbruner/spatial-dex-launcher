@@ -107,6 +107,8 @@ android {
     packaging {
         jniLibs {
             pickFirsts += listOf("**/libc++_shared.so")
+            // Vendor libglasses.so may not be 16 KiB-page aligned; legacy extract avoids load crashes on newer Android.
+            useLegacyPackaging = true
         }
     }
 

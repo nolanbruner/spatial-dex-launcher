@@ -3,6 +3,7 @@ package com.spatialdex.launcher.spatial
 import android.app.Presentation
 import android.content.Context
 import android.os.Bundle
+import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.SurfaceHolder
@@ -13,15 +14,17 @@ import com.spatialdex.launcher.domain.ViewReferenceFrame
 
 class SpatialPresentation(
     context: Context,
-    display: Display,
+    private val presentationDisplay: Display,
     private val poseProvider: () -> HeadPoseSnapshot,
     private val viewReference: () -> ViewReferenceFrame,
-) : Presentation(context, display), SurfaceHolder.Callback {
+) : Presentation(context, presentationDisplay), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private var filamentScene: FilamentScene? = null
-    private val choreographer = Choreographer.getInstance()
+    // Vsync for the presentation display; falls back to main when per-display API is unavailable.
+    private val choreographer: Choreographer = choreographerForDisplay(presentationDisplay)
     private var frameLoopActive = false
+    private var renderGeneration = 0
 
     private val frameCallback =
         object : Choreographer.FrameCallback {
@@ -34,10 +37,14 @@ class SpatialPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window?.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window?.addFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+        )
         surfaceView = SurfaceView(context)
         setContentView(surfaceView)
         surfaceView.holder.addCallback(this)
+        Log.i(TAG, "Presentation on display id=${presentationDisplay.displayId} name=${presentationDisplay.name}")
     }
 
     override fun onStop() {
@@ -45,23 +52,52 @@ class SpatialPresentation(
         super.onStop()
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        filamentScene = FilamentScene(surfaceView, poseProvider, viewReference)
-        startFrameLoop()
+    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val generationAtPost = renderGeneration
+        surfaceView.post {
+            if (generationAtPost != renderGeneration || !isShowing) return@post
+            try {
+                if (filamentScene == null) {
+                    filamentScene =
+                        FilamentScene(
+                            surfaceView,
+                            presentationDisplay,
+                            poseProvider,
+                            viewReference,
+                        )
+                    startFrameLoop()
+                }
+                filamentScene?.onSurfaceResize(width, height)
+                Log.i(TAG, "Filament surface ${width}x$height on display ${presentationDisplay.displayId}")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Filament init failed on presentation display", t)
+            }
+        }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        renderGeneration++
         stopFrameLoop()
-        filamentScene?.destroy()
-        filamentScene = null
+        destroyFilamentScene()
     }
 
     fun pauseRendering() {
+        renderGeneration++
         stopFrameLoop()
-        filamentScene?.destroy()
+        destroyFilamentScene()
+    }
+
+    private fun destroyFilamentScene() {
+        val scene = filamentScene ?: return
         filamentScene = null
+        try {
+            scene.destroy()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Filament destroy failed", t)
+        }
     }
 
     private fun startFrameLoop() {
@@ -73,5 +109,22 @@ class SpatialPresentation(
     private fun stopFrameLoop() {
         frameLoopActive = false
         choreographer.removeFrameCallback(frameCallback)
+    }
+
+    companion object {
+        private const val TAG = "SpatialPresentation"
+
+        private fun choreographerForDisplay(display: Display): Choreographer {
+            return runCatching {
+                val method =
+                    Choreographer::class.java.getMethod(
+                        "getInstanceForDisplay",
+                        Display::class.java,
+                    )
+                method.invoke(null, display) as Choreographer
+            }.getOrElse {
+                Choreographer.getInstance()
+            }
+        }
     }
 }

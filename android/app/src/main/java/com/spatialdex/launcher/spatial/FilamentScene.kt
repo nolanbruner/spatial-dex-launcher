@@ -1,20 +1,27 @@
 package com.spatialdex.launcher.spatial
 
+import android.view.Display
+import android.view.Surface
 import android.view.SurfaceView
 import com.google.android.filament.Box
+import com.google.android.filament.Camera
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
+import com.google.android.filament.Fence
 import com.google.android.filament.IndexBuffer
 import com.google.android.filament.RenderableManager
+import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
+import com.google.android.filament.SwapChain
 import com.google.android.filament.VertexBuffer
+import com.google.android.filament.View
+import com.google.android.filament.Viewport
+import com.google.android.filament.android.DisplayHelper
+import com.google.android.filament.android.UiHelper
 import com.google.android.filament.gltfio.MaterialProvider
 import com.google.android.filament.gltfio.UbershaderProvider
-import com.google.android.filament.utils.ModelViewer
-import com.google.android.filament.utils.Utils
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
-import com.spatialdex.launcher.domain.PoseSource
 import com.spatialdex.launcher.domain.ViewReferenceFrame
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -22,59 +29,68 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Filament 3DoF scene: dark studio skybox, head-compensated camera, curved Dex panel mesh.
+ * Filament 3DoF scene on a [SurfaceView]. Does not use [com.google.android.filament.utils.ModelViewer]
+ * because its render path overwrites the camera from a fixed orbit manipulator each frame.
  */
 class FilamentScene(
-    surfaceView: SurfaceView,
+    private val surfaceView: SurfaceView,
+    private val presentationDisplay: Display,
     private val poseProvider: () -> HeadPoseSnapshot,
     private val viewReference: () -> ViewReferenceFrame,
 ) {
-    private val modelViewer = ModelViewer(surfaceView)
-    private val engine: Engine = modelViewer.engine
-    private val scene: Scene = modelViewer.scene
-    private val camera = modelViewer.camera
+    init {
+        FilamentInit.ensureLoaded()
+    }
+
+    val engine: Engine = Engine.create()
+    private val renderer: Renderer = engine.createRenderer()
+    val scene: Scene = engine.createScene()
+    val camera: Camera =
+        engine.createCamera(engine.entityManager.create()).apply {
+            setExposure(16f, 1 / 125f, 100f)
+        }
+    val view: View =
+        engine.createView().apply {
+            scene = this@FilamentScene.scene
+            camera = this@FilamentScene.camera
+            isPostProcessingEnabled = false
+            bloomOptions = bloomOptions.apply { enabled = false }
+        }
+
     private val ubershaderProvider = UbershaderProvider(engine)
     private val panelEntity = EntityManager.get().create()
     private var panelMaterial: com.google.android.filament.MaterialInstance? = null
+    @Volatile private var destroyed = false
+
+    private val displayHelper = DisplayHelper(surfaceView.context)
+    private val uiHelper =
+        UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK).apply {
+            renderCallback = SurfaceCallback()
+            attachTo(surfaceView)
+        }
+    private var swapChain: SwapChain? = null
 
     init {
-        Utils.init()
-        scene.skybox =
-            Skybox.Builder().color(0.03f, 0.03f, 0.07f, 1f).build(engine)
-        camera.setExposure(16f, 1 / 125f, 100f)
+        scene.skybox = Skybox.Builder().color(0.12f, 0.14f, 0.22f, 1f).build(engine)
         camera.setLensProjection(45.0, 16.0 / 9.0, 0.1, 50.0)
         buildCurvedPanel()
     }
 
-    fun onFrame(frameTimeNanos: Long) {
-        updateCamera()
-        modelViewer.render(frameTimeNanos)
+    fun onSurfaceResize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val aspect = width.toDouble() / height.toDouble()
+        camera.setLensProjection(45.0, aspect, 0.1, 50.0)
+        view.viewport = Viewport(0, 0, width, height)
     }
 
-    private fun updateCamera() {
-        val raw = poseProvider()
-        if (raw.source == PoseSource.Stale) return
-        val pose = viewReference().apply(raw)
-        val (iqw, iqx, iqy, iqz) = inverseQuaternion(pose.qw, pose.qx, pose.qy, pose.qz)
-        val forward = rotateVectorByQuat(0f, 0f, -1f, iqw, iqx, iqy, iqz)
-        val up = rotateVectorByQuat(0f, 1f, 0f, iqw, iqx, iqy, iqz)
-        val eyeX = -forward[0] * 0.05f
-        val eyeY = -forward[1] * 0.05f
-        val eyeZ = -forward[2] * 0.05f
-        val tcx = eyeX + forward[0]
-        val tcy = eyeY + forward[1]
-        val tcz = eyeZ + forward[2]
-        camera.lookAt(
-            eyeX.toDouble(),
-            eyeY.toDouble(),
-            eyeZ.toDouble(),
-            tcx.toDouble(),
-            tcy.toDouble(),
-            tcz.toDouble(),
-            up[0].toDouble(),
-            up[1].toDouble(),
-            up[2].toDouble(),
-        )
+    fun onFrame(frameTimeNanos: Long) {
+        if (destroyed || !uiHelper.isReadyToRender) return
+        val swap = swapChain ?: return
+        HeadPoseCamera.applyWorldLock(camera, poseProvider(), viewReference())
+        if (renderer.beginFrame(swap, frameTimeNanos)) {
+            renderer.render(view)
+            renderer.endFrame()
+        }
     }
 
     private fun buildCurvedPanel() {
@@ -85,21 +101,17 @@ class FilamentScene(
         val startRad = Math.toRadians((-arcDeg / 2f).toDouble())
         val stepRad = Math.toRadians((arcDeg / segments).toDouble())
 
-        val verts = FloatArray((segments + 1) * 2 * 3)
-        var vi = 0
+        val vertCount = (segments + 1) * 2
+        data class PanelVert(val x: Float, val y: Float, val z: Float, val u: Float, val v: Float)
+        val panelVerts = ArrayList<PanelVert>(vertCount)
         for (i in 0..segments) {
             val theta = startRad + stepRad * i
-            val x = sin(theta) * radius
-            val z = -cos(theta) * radius
-            verts[vi++] = x.toFloat()
-            verts[vi++] = -halfH
-            verts[vi++] = z.toFloat()
-            verts[vi++] = x.toFloat()
-            verts[vi++] = halfH
-            verts[vi++] = z.toFloat()
+            val x = sin(theta) * radius.toDouble()
+            val z = -cos(theta) * radius.toDouble()
+            val u = i.toFloat() / segments.toFloat()
+            panelVerts.add(PanelVert(x.toFloat(), -halfH, z.toFloat(), u, 0f))
+            panelVerts.add(PanelVert(x.toFloat(), halfH, z.toFloat(), u, 1f))
         }
-
-        val vertCount = (segments + 1) * 2
         val indices = ShortArray(segments * 6)
         var ii = 0
         for (s in 0 until segments) {
@@ -115,6 +127,21 @@ class FilamentScene(
             indices[ii++] = rt
         }
 
+        val packed =
+            ByteBuffer.allocateDirect(vertCount * 28).order(ByteOrder.nativeOrder()).also { buf ->
+                for (v in panelVerts) {
+                    buf.putFloat(v.x)
+                    buf.putFloat(v.y)
+                    buf.putFloat(v.z)
+                    buf.putFloat(v.u)
+                    buf.putFloat(v.v)
+                    repeat(4) {
+                        buf.put(0xFF.toByte())
+                    }
+                }
+                buf.rewind()
+            }
+
         val vertexBuffer =
             VertexBuffer.Builder()
                 .vertexCount(vertCount)
@@ -124,17 +151,25 @@ class FilamentScene(
                     0,
                     VertexBuffer.AttributeType.FLOAT3,
                     0,
-                    12,
+                    28,
                 )
+                .attribute(
+                    VertexBuffer.VertexAttribute.UV0,
+                    0,
+                    VertexBuffer.AttributeType.FLOAT2,
+                    12,
+                    28,
+                )
+                .attribute(
+                    VertexBuffer.VertexAttribute.COLOR,
+                    0,
+                    VertexBuffer.AttributeType.UBYTE4,
+                    20,
+                    28,
+                )
+                .normalized(VertexBuffer.VertexAttribute.COLOR)
                 .build(engine)
-        vertexBuffer.setBufferAt(
-            engine,
-            0,
-            ByteBuffer.allocateDirect(verts.size * 4).order(ByteOrder.nativeOrder()).also {
-                it.asFloatBuffer().put(verts)
-                it.rewind()
-            },
-        )
+        vertexBuffer.setBufferAt(engine, 0, packed)
 
         val indexBuffer =
             IndexBuffer.Builder()
@@ -153,12 +188,14 @@ class FilamentScene(
             MaterialProvider.MaterialKey().apply {
                 unlit = true
                 doubleSided = true
+                hasVertexColors = true
             }
         val mat =
             checkNotNull(
-                ubershaderProvider.createMaterialInstance(materialKey, intArrayOf(0), "", ""),
+                ubershaderProvider.createMaterialInstance(materialKey, intArrayOf(), "panel", ""),
             ) { "UbershaderProvider failed to create panel material" }
-        mat.setParameter("baseColorFactor", 0.12f, 0.16f, 0.32f, 1.0f)
+        mat.setParameter("baseColorFactor", 0.10f, 0.26f, 0.86f, 1.0f)
+        mat.setParameter("emissiveFactor", 0.08f, 0.14f, 0.35f)
         panelMaterial = mat
         RenderableManager.Builder(1)
             .boundingBox(Box(-3f, -1f, -4f, 3f, 1f, 0.5f))
@@ -177,41 +214,45 @@ class FilamentScene(
     }
 
     fun destroy() {
+        if (destroyed) return
+        destroyed = true
+        uiHelper.detach()
         scene.removeEntity(panelEntity)
         panelMaterial?.let { engine.destroyMaterialInstance(it) }
         panelMaterial = null
         EntityManager.get().destroy(panelEntity)
         ubershaderProvider.destroyMaterials()
         ubershaderProvider.destroy()
-        modelViewer.destroyModel()
+        swapChain?.let { engine.destroySwapChain(it) }
+        engine.destroyRenderer(renderer)
+        engine.destroyView(view)
+        engine.destroyScene(scene)
+        engine.destroyCameraComponent(camera.entity)
+        EntityManager.get().destroy(camera.entity)
+        engine.destroy()
     }
 
-    private data class Quat4(val w: Float, val x: Float, val y: Float, val z: Float)
+    private inner class SurfaceCallback : UiHelper.RendererCallback {
+        override fun onNativeWindowChanged(surface: Surface) {
+            swapChain?.let { engine.destroySwapChain(it) }
+            swapChain = engine.createSwapChain(surface)
+            displayHelper.attach(renderer, presentationDisplay)
+        }
 
-    private fun inverseQuaternion(w: Float, x: Float, y: Float, z: Float): Quat4 {
-        val len2 = w * w + x * x + y * y + z * z
-        if (len2 < 1e-8f) return Quat4(1f, 0f, 0f, 0f)
-        val inv = 1f / len2
-        return Quat4(w * inv, -x * inv, -y * inv, -z * inv)
-    }
+        override fun onDetachedFromSurface() {
+            displayHelper.detach()
+            swapChain?.let {
+                engine.destroySwapChain(it)
+                engine.flushAndWait()
+                swapChain = null
+            }
+        }
 
-    private fun rotateVectorByQuat(
-        vx: Float,
-        vy: Float,
-        vz: Float,
-        qw: Float,
-        qx: Float,
-        qy: Float,
-        qz: Float,
-    ): FloatArray {
-        val ix = qw * vx + qy * vz - qz * vy
-        val iy = qw * vy + qz * vx - qx * vz
-        val iz = qw * vz + qx * vy - qy * vx
-        val iw = -qx * vx - qy * vy - qz * vz
-        return floatArrayOf(
-            ix * qw + iw * -qx + iy * -qz - iz * -qy,
-            iy * qw + iw * -qy + iz * -qx - ix * -qz,
-            iz * qw + iw * -qz + ix * -qy - iy * -qx,
-        )
+        override fun onResized(width: Int, height: Int) {
+            onSurfaceResize(width, height)
+            val fence = engine.createFence()
+            fence.wait(Fence.Mode.FLUSH, Fence.WAIT_FOR_EVER)
+            engine.destroyFence(fence)
+        }
     }
 }

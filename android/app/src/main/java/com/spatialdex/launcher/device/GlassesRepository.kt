@@ -30,6 +30,8 @@ class GlassesRepository(
     private val usb = UsbGlassesMonitor(context.applicationContext)
     private var usbConnection: UsbDeviceConnection? = null
     private var poseJob: Job? = null
+    private var lastPoseFreshNanos = 0L
+    private var lastPoseFingerprint = ""
 
     private val _connection = MutableStateFlow(GlassesConnection())
     val connection: StateFlow<GlassesConnection> = _connection.asStateFlow()
@@ -63,6 +65,9 @@ class GlassesRepository(
     fun pauseImuForActivity() {
         poseJob?.cancel()
         poseJob = null
+        lastPoseFingerprint = ""
+        lastPoseFreshNanos = 0L
+        if (!_connection.value.sdkHandleAlive) return
         scope.launch(Dispatchers.IO) { VitureGlassesBridge.closeImuPoseStream() }
     }
 
@@ -181,8 +186,19 @@ class GlassesRepository(
         poseJob = scope.launch(Dispatchers.Default) {
             while (isActive) {
                 val raw = VitureGlassesBridge.readPose(useMock)
+                if (raw.source == PoseSource.Stale) {
+                    _pose.value = raw
+                    delay(8)
+                    continue
+                }
                 val now = System.nanoTime()
-                val staleMs = (now - raw.timestampNs) / 1_000_000
+                val fingerprint =
+                    "${raw.rollDeg},${raw.pitchDeg},${raw.yawDeg},${raw.timestampNs}"
+                if (fingerprint != lastPoseFingerprint) {
+                    lastPoseFingerprint = fingerprint
+                    lastPoseFreshNanos = now
+                }
+                val staleMs = (now - lastPoseFreshNanos) / 1_000_000
                 val snapshot =
                     if (_connection.value.isReady && staleMs > 100 && !useMock) {
                         raw.copy(source = PoseSource.Stale)
