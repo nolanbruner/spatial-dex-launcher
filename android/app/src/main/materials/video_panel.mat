@@ -1,0 +1,22 @@
+material {
+    name : video_panel,
+    shadingModel : unlit,
+    blending : opaque,
+    parameters : [
+        {
+            type : samplerExternal,
+            name : videoTexture
+        }
+    ],
+    requires : [
+        uv0
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 sampled = texture(materialParams_videoTexture, getUV0());
+        material.baseColor = vec4(sampled.rgb, 1.0);
+    }
+}

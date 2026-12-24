@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import com.spatialdex.launcher.device.GlassesRepository
+import com.spatialdex.launcher.media.PanelVideoPlayer
 import com.spatialdex.launcher.spatial.FilamentInit
 import com.spatialdex.launcher.spatial.SpatialSession
 import com.spatialdex.launcher.ui.controller.ControllerScreen
@@ -20,13 +21,16 @@ import com.spatialdex.launcher.ui.theme.ControllerTheme
 class MainActivity : ComponentActivity() {
 
     private val repository by lazy { GlassesRepository(applicationContext, lifecycleScope) }
-    private val spatialSession by lazy { SpatialSession(this, repository, lifecycleScope) }
+    private val panelVideoPlayer by lazy { PanelVideoPlayer(applicationContext) }
+    private val spatialSession by lazy {
+        SpatialSession(this, repository, lifecycleScope, panelVideoPlayer)
+    }
 
     private val viewModel: ControllerViewModel by viewModels {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                ControllerViewModel(repository, spatialSession) as T
+                ControllerViewModel(repository, spatialSession, panelVideoPlayer) as T
         }
     }
 
@@ -56,6 +60,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         spatialSession.stop()
         repository.stop()
+        panelVideoPlayer.release()
         super.onDestroy()
     }
 }

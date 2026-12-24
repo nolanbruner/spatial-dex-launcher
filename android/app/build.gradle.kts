@@ -32,7 +32,7 @@ android {
         minSdk = 33
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-m1"
+        versionName = "0.1.0-m2"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -137,6 +137,7 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
@@ -151,4 +152,5 @@ dependencies {
     implementation(libs.filament.android)
     implementation(libs.filament.utils.android)
     implementation(libs.gltfio.android)
+    implementation(libs.androidx.media3.exoplayer)
 }

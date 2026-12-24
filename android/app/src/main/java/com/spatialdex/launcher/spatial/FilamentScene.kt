@@ -1,5 +1,7 @@
 package com.spatialdex.launcher.spatial
 
+import android.graphics.SurfaceTexture
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.SurfaceView
@@ -9,11 +11,16 @@ import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
 import com.google.android.filament.Fence
 import com.google.android.filament.IndexBuffer
+import com.google.android.filament.Material
+import com.google.android.filament.MaterialInstance
 import com.google.android.filament.RenderableManager
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
+import com.google.android.filament.Stream
 import com.google.android.filament.SwapChain
+import com.google.android.filament.Texture
+import com.google.android.filament.TextureSampler
 import com.google.android.filament.VertexBuffer
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
@@ -22,7 +29,10 @@ import com.google.android.filament.android.UiHelper
 import com.google.android.filament.gltfio.MaterialProvider
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
+import com.spatialdex.launcher.domain.PanelContentMode
+import com.spatialdex.launcher.domain.PanelGeometryMode
 import com.spatialdex.launcher.domain.ViewReferenceFrame
+import com.spatialdex.launcher.media.PanelVideoPlayer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.cos
@@ -37,6 +47,8 @@ class FilamentScene(
     private val presentationDisplay: Display,
     private val poseProvider: () -> HeadPoseSnapshot,
     private val viewReference: () -> ViewReferenceFrame,
+    private val panelGeometryMode: PanelGeometryMode = PanelGeometryMode.Curved,
+    private val onPanelModeChanged: (PanelContentMode) -> Unit = {},
 ) {
     init {
         FilamentInit.ensureLoaded()
@@ -59,7 +71,13 @@ class FilamentScene(
 
     private val ubershaderProvider = UbershaderProvider(engine)
     private val panelEntity = EntityManager.get().create()
-    private var panelMaterial: com.google.android.filament.MaterialInstance? = null
+    private var placeholderMaterial: MaterialInstance? = null
+    @Volatile private var panelContentMode: PanelContentMode = PanelContentMode.PlaceholderSolid
+    private var videoMaterial: Material? = null
+    private var videoMaterialInstance: MaterialInstance? = null
+    private var oesVideo: OesVideoSurface? = null
+    private var panelVideoPlayer: PanelVideoPlayer? = null
+    @Volatile private var pendingVideoActivation = false
     @Volatile private var destroyed = false
 
     private val displayHelper = DisplayHelper(surfaceView.context)
@@ -72,20 +90,40 @@ class FilamentScene(
 
     init {
         scene.skybox = Skybox.Builder().color(0.12f, 0.14f, 0.22f, 1f).build(engine)
-        camera.setLensProjection(45.0, 16.0 / 9.0, 0.1, 50.0)
-        buildCurvedPanel()
+        // Slightly wider than 45° so the cylindrical panel reads as one screen, not two facets.
+        camera.setLensProjection(58.0, 16.0 / 9.0, 0.1, 50.0)
+        when (panelGeometryMode) {
+            PanelGeometryMode.Curved -> buildCurvedPanel()
+            PanelGeometryMode.FlatDebug -> buildFlatPanel()
+        }
+        loadVideoMaterial()
+        Log.i(TAG, "Scene init geometry=$panelGeometryMode")
     }
+
+    fun bindPanelVideoPlayer(player: PanelVideoPlayer) {
+        panelVideoPlayer = player
+    }
+
+    fun requestVideoActivation() {
+        pendingVideoActivation = true
+    }
+
+    fun panelContentMode(): PanelContentMode = panelContentMode
 
     fun onSurfaceResize(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         val aspect = width.toDouble() / height.toDouble()
-        camera.setLensProjection(45.0, aspect, 0.1, 50.0)
+        camera.setLensProjection(58.0, aspect, 0.1, 50.0)
         view.viewport = Viewport(0, 0, width, height)
     }
 
     fun onFrame(frameTimeNanos: Long) {
         if (destroyed || !uiHelper.isReadyToRender) return
         val swap = swapChain ?: return
+        if (pendingVideoActivation && panelContentMode == PanelContentMode.PlaceholderSolid) {
+            pendingVideoActivation = false
+            activateVideoPipeline()
+        }
         HeadPoseCamera.applyWorldLock(camera, poseProvider(), viewReference())
         if (renderer.beginFrame(swap, frameTimeNanos)) {
             renderer.render(view)
@@ -93,24 +131,118 @@ class FilamentScene(
         }
     }
 
+    fun detachVideoSurface() {
+        panelVideoPlayer?.pause()
+        panelVideoPlayer?.detachSurfaceBlocking()
+    }
+
+    private fun loadVideoMaterial() {
+        try {
+            val bytes =
+                surfaceView.context.assets.open("materials/video_panel.filamat").use { stream ->
+                    stream.readBytes()
+                }
+            val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+            buffer.put(bytes)
+            buffer.flip()
+            videoMaterial =
+                Material.Builder().payload(buffer, buffer.remaining()).build(engine)
+            videoMaterialInstance = videoMaterial?.createInstance()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to load video_panel.filamat", t)
+        }
+    }
+
+    private fun activateVideoPipeline() {
+        val videoMatInst = videoMaterialInstance ?: return
+        if (destroyed) return
+        teardownOesVideo(keepPlaceholder = true)
+        try {
+            val surfaceTexture = SurfaceTexture(0).also { it.detachFromGLContext() }
+            val surface = Surface(surfaceTexture)
+            val stream = Stream.Builder().stream(surfaceTexture).build(engine)
+            val texture =
+                Texture.Builder()
+                    .sampler(Texture.Sampler.SAMPLER_EXTERNAL)
+                    .format(Texture.InternalFormat.RGB8)
+                    .build(engine)
+            texture.setExternalStream(engine, stream)
+            val sampler =
+                TextureSampler(
+                    TextureSampler.MinFilter.LINEAR,
+                    TextureSampler.MagFilter.LINEAR,
+                    TextureSampler.WrapMode.CLAMP_TO_EDGE,
+                )
+            videoMatInst.setParameter("videoTexture", texture, sampler)
+            val rm = engine.renderableManager
+            val instance = rm.getInstance(panelEntity)
+            rm.setMaterialInstanceAt(instance, 0, videoMatInst)
+            oesVideo =
+                OesVideoSurface(surfaceTexture, surface, stream, texture, ready = true).also {
+                    Log.i(TAG, "OES video surface ready geometry=$panelGeometryMode")
+                }
+            panelContentMode = PanelContentMode.VideoOes
+            onPanelModeChanged(panelContentMode)
+            panelVideoPlayer?.attachSurface(surface)
+        } catch (t: Throwable) {
+            Log.e(TAG, "activateVideoPipeline failed", t)
+        }
+    }
+
+    private fun teardownOesVideo(keepPlaceholder: Boolean) {
+        oesVideo?.let { oes ->
+            oes.ready = false
+            panelVideoPlayer?.detachSurfaceBlocking()
+            oes.surface.release()
+            oes.surfaceTexture.release()
+            engine.destroyStream(oes.filamentStream)
+            engine.destroyTexture(oes.filamentTexture)
+        }
+        oesVideo = null
+        val placeholder = placeholderMaterial
+        if (keepPlaceholder && placeholder != null) {
+            val rm = engine.renderableManager
+            val instance = rm.getInstance(panelEntity)
+            rm.setMaterialInstanceAt(instance, 0, placeholder)
+            panelContentMode = PanelContentMode.PlaceholderSolid
+            onPanelModeChanged(panelContentMode)
+        }
+    }
+
+    private data class PanelVert(val x: Float, val y: Float, val z: Float, val u: Float, val v: Float)
+
+    /**
+     * OpenXR-style cylinder (same mapping as DisplayXR / XrCompositionLayerCylinderKHR):
+     * x=sin(a)*r, z=-cos(a)*r, height=(centralAngle*r)/aspectRatio.
+     * U continuous along the arc; V flipped for OES (bottom=1, top=0).
+     */
     private fun buildCurvedPanel() {
-        val segments = 28
-        val arcDeg = 72f
-        val radius = 2.6f
-        val halfH = 0.65f
-        val startRad = Math.toRadians((-arcDeg / 2f).toDouble())
-        val stepRad = Math.toRadians((arcDeg / segments).toDouble())
+        val segments = 64
+        val centralAngle = Math.toRadians(90.0).toFloat()
+        val radius = 2.0f
+        val aspectRatio = 16f / 9f
+        // OpenXR cylinder: total height = (centralAngle * radius) / aspectRatio
+        val halfH = (centralAngle * radius) / aspectRatio * 0.5f
+        val halfAngle = centralAngle * 0.5f
 
         val vertCount = (segments + 1) * 2
-        data class PanelVert(val x: Float, val y: Float, val z: Float, val u: Float, val v: Float)
         val panelVerts = ArrayList<PanelVert>(vertCount)
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
         for (i in 0..segments) {
-            val theta = startRad + stepRad * i
-            val x = sin(theta) * radius.toDouble()
-            val z = -cos(theta) * radius.toDouble()
-            val u = i.toFloat() / segments.toFloat()
-            panelVerts.add(PanelVert(x.toFloat(), -halfH, z.toFloat(), u, 0f))
-            panelVerts.add(PanelVert(x.toFloat(), halfH, z.toFloat(), u, 1f))
+            val t = i.toFloat() / segments.toFloat()
+            val a = -halfAngle + t * centralAngle
+            val x = sin(a.toDouble()).toFloat() * radius
+            val z = -cos(a.toDouble()).toFloat() * radius
+            val u = 1f - t
+            panelVerts.add(PanelVert(x, -halfH, z, u, 0f))
+            panelVerts.add(PanelVert(x, halfH, z, u, 1f))
+            minX = minOf(minX, x)
+            maxX = maxOf(maxX, x)
+            minZ = minOf(minZ, z)
+            maxZ = maxOf(maxZ, z)
         }
         val indices = ShortArray(segments * 6)
         var ii = 0
@@ -126,9 +258,40 @@ class FilamentScene(
             indices[ii++] = rb
             indices[ii++] = rt
         }
+        val cx = (minX + maxX) * 0.5f
+        val cz = (minZ + maxZ) * 0.5f
+        val hx = (maxX - minX) * 0.5f + 0.05f
+        val hz = (maxZ - minZ) * 0.5f + 0.05f
+        mountPanelRenderable(panelVerts, indices, Box(cx, 0f, cz, hx, halfH + 0.05f, hz))
+    }
 
+    /** Single front-facing quad for A/B debug (same UV convention as curved). */
+    private fun buildFlatPanel() {
+        val halfW = 1.6f
+        val halfH = halfW * 9f / 16f
+        val z = -2.0f
+        val panelVerts =
+            listOf(
+                PanelVert(-halfW, -halfH, z, 1f, 0f),
+                PanelVert(halfW, -halfH, z, 0f, 0f),
+                PanelVert(-halfW, halfH, z, 1f, 1f),
+                PanelVert(halfW, halfH, z, 0f, 1f),
+            )
+        // Two triangles sharing the diagonal: LB-RB-LT and LT-RB-RT.
+        val indices = shortArrayOf(0, 1, 2, 2, 1, 3)
+        mountPanelRenderable(panelVerts, indices, Box(0f, 0f, z, halfW, halfH, 0.05f))
+    }
+
+    private fun mountPanelRenderable(
+        panelVerts: List<PanelVert>,
+        indices: ShortArray,
+        bounds: Box,
+    ) {
+        val vertCount = panelVerts.size
+        // float3 + float2 + ubyte4 = 24 bytes (was wrongly declared as 28 → scrambled mesh).
+        val stride = 24
         val packed =
-            ByteBuffer.allocateDirect(vertCount * 28).order(ByteOrder.nativeOrder()).also { buf ->
+            ByteBuffer.allocateDirect(vertCount * stride).order(ByteOrder.nativeOrder()).also { buf ->
                 for (v in panelVerts) {
                     buf.putFloat(v.x)
                     buf.putFloat(v.y)
@@ -151,21 +314,28 @@ class FilamentScene(
                     0,
                     VertexBuffer.AttributeType.FLOAT3,
                     0,
-                    28,
+                    stride,
                 )
                 .attribute(
                     VertexBuffer.VertexAttribute.UV0,
                     0,
                     VertexBuffer.AttributeType.FLOAT2,
                     12,
-                    28,
+                    stride,
+                )
+                .attribute(
+                    VertexBuffer.VertexAttribute.UV1,
+                    0,
+                    VertexBuffer.AttributeType.FLOAT2,
+                    12,
+                    stride,
                 )
                 .attribute(
                     VertexBuffer.VertexAttribute.COLOR,
                     0,
                     VertexBuffer.AttributeType.UBYTE4,
                     20,
-                    28,
+                    stride,
                 )
                 .normalized(VertexBuffer.VertexAttribute.COLOR)
                 .build(engine)
@@ -196,9 +366,9 @@ class FilamentScene(
             ) { "UbershaderProvider failed to create panel material" }
         mat.setParameter("baseColorFactor", 0.10f, 0.26f, 0.86f, 1.0f)
         mat.setParameter("emissiveFactor", 0.08f, 0.14f, 0.35f)
-        panelMaterial = mat
+        placeholderMaterial = mat
         RenderableManager.Builder(1)
-            .boundingBox(Box(-3f, -1f, -4f, 3f, 1f, 0.5f))
+            .boundingBox(bounds)
             .material(0, mat)
             .geometry(
                 0,
@@ -216,10 +386,16 @@ class FilamentScene(
     fun destroy() {
         if (destroyed) return
         destroyed = true
+        detachVideoSurface()
+        teardownOesVideo(keepPlaceholder = false)
+        videoMaterialInstance?.let { engine.destroyMaterialInstance(it) }
+        videoMaterialInstance = null
+        videoMaterial?.let { engine.destroyMaterial(it) }
+        videoMaterial = null
         uiHelper.detach()
         scene.removeEntity(panelEntity)
-        panelMaterial?.let { engine.destroyMaterialInstance(it) }
-        panelMaterial = null
+        placeholderMaterial?.let { engine.destroyMaterialInstance(it) }
+        placeholderMaterial = null
         EntityManager.get().destroy(panelEntity)
         ubershaderProvider.destroyMaterials()
         ubershaderProvider.destroy()
@@ -254,5 +430,9 @@ class FilamentScene(
             fence.wait(Fence.Mode.FLUSH, Fence.WAIT_FOR_EVER)
             engine.destroyFence(fence)
         }
+    }
+
+    companion object {
+        private const val TAG = "FilamentScene"
     }
 }
