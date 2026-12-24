@@ -8,8 +8,16 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/**
+ * World-locked 3DoF: camera follows head so the panel stays fixed in world space.
+ *
+ * Filament / OpenGL: +Y up, camera looks down -Z.
+ * Pose euler (after [ViewReferenceFrame] recenter) is applied yaw→pitch→roll with
+ * the same signs as the SDK (no blanket negation). Recenter zeros via offsets only.
+ */
 object HeadPoseCamera {
-    private const val EYE_DIST = 0.08
+    private const val EYE_DIST = 0.05
+    private const val PANEL_Z = -2.6
 
     fun applyWorldLock(
         camera: Camera,
@@ -17,54 +25,108 @@ object HeadPoseCamera {
         viewReference: ViewReferenceFrame,
     ) {
         if (raw.source == PoseSource.Stale) {
-            camera.lookAt(0.0, 0.0, 0.0, 0.0, 0.0, -2.6, 0.0, 1.0, 0.0)
+            camera.lookAt(0.0, 0.0, 0.0, 0.0, 0.0, PANEL_Z, 0.0, 1.0, 0.0)
             return
         }
         val pose = viewReference.apply(raw)
-        val yaw = Math.toRadians(-pose.yawDeg.toDouble())
-        val pitch = Math.toRadians(-pose.pitchDeg.toDouble())
-        val roll = Math.toRadians(-pose.rollDeg.toDouble())
+        // Pitch: +SDK nose-up → +local pitch (look up). Roll kept as reported.
+        // Yaw: use SDK sign directly (negating made left/right feel swapped).
+        val yaw = Math.toRadians(pose.yawDeg.toDouble())
+        val pitch = Math.toRadians(pose.pitchDeg.toDouble())
+        val roll = Math.toRadians(pose.rollDeg.toDouble())
 
+        // Basis: forward (-Z), up (+Y).
         var fx = 0.0
         var fy = 0.0
         var fz = -1.0
-        var upx = 0.0
-        var upy = 1.0
-        var upz = 0.0
+        var ux = 0.0
+        var uy = 1.0
+        var uz = 0.0
 
-        val sinY = sin(yaw)
-        val cosY = cos(yaw)
-        fx = sinY * fz
-        fz = cosY * fz
-        upx = sinY * upz
-        upz = cosY * upz
-
-        val sinP = sin(pitch)
-        val cosP = cos(pitch)
-        val fy1 = cosP * fy - sinP * fz
-        fz = sinP * fy + cosP * fz
-        fy = fy1
-        val upy1 = cosP * upy - sinP * upz
-        upz = sinP * upy + cosP * upz
-        upy = upy1
-
-        val sinR = sin(roll)
-        val cosR = cos(roll)
-        val upx1 = cosR * upx + sinR * upy
-        val upy2 = -sinR * upx + cosR * upy
-        upx = upx1
-        upy = upy2
-
-        val len = sqrt(fx * fx + fy * fy + fz * fz)
-        if (len > 1e-6) {
-            fx /= len
-            fy /= len
-            fz /= len
+        // Yaw around +Y.
+        run {
+            val s = sin(yaw)
+            val c = cos(yaw)
+            val nfx = c * fx + s * fz
+            val nfz = -s * fx + c * fz
+            fx = nfx
+            fz = nfz
+            val nux = c * ux + s * uz
+            val nuz = -s * ux + c * uz
+            ux = nux
+            uz = nuz
         }
+
+        // Pitch around local right (forward × up).
+        run {
+            val rx = uy * fz - uz * fy
+            val ry = uz * fx - ux * fz
+            val rz = ux * fy - uy * fx
+            val r = normalize(rx, ry, rz)
+            val rotatedF = rotateAround(fx, fy, fz, r[0], r[1], r[2], pitch)
+            fx = rotatedF[0]
+            fy = rotatedF[1]
+            fz = rotatedF[2]
+            val rotatedU = rotateAround(ux, uy, uz, r[0], r[1], r[2], pitch)
+            ux = rotatedU[0]
+            uy = rotatedU[1]
+            uz = rotatedU[2]
+        }
+
+        // Roll around forward.
+        run {
+            val f = normalize(fx, fy, fz)
+            fx = f[0]
+            fy = f[1]
+            fz = f[2]
+            val rotatedU = rotateAround(ux, uy, uz, fx, fy, fz, roll)
+            ux = rotatedU[0]
+            uy = rotatedU[1]
+            uz = rotatedU[2]
+        }
+
+        val f = normalize(fx, fy, fz)
+        fx = f[0]
+        fy = f[1]
+        fz = f[2]
+        // Orthonormalize up.
+        val fDotU = ux * fx + uy * fy + uz * fz
+        val u = normalize(ux - fx * fDotU, uy - fy * fDotU, uz - fz * fDotU)
+        ux = u[0]
+        uy = u[1]
+        uz = u[2]
 
         val ex = -fx * EYE_DIST
         val ey = -fy * EYE_DIST
         val ez = -fz * EYE_DIST
-        camera.lookAt(ex, ey, ez, ex + fx, ey + fy, ez + fz, upx, upy, upz)
+        camera.lookAt(ex, ey, ez, ex + fx, ey + fy, ez + fz, ux, uy, uz)
+    }
+
+    private fun normalize(x: Double, y: Double, z: Double): DoubleArray {
+        val len = sqrt(x * x + y * y + z * z).coerceAtLeast(1e-6)
+        return doubleArrayOf(x / len, y / len, z / len)
+    }
+
+    /** Rodrigues rotation of v around unit axis a by angle radians. */
+    private fun rotateAround(
+        vx: Double,
+        vy: Double,
+        vz: Double,
+        ax: Double,
+        ay: Double,
+        az: Double,
+        angle: Double,
+    ): DoubleArray {
+        val s = sin(angle)
+        val c = cos(angle)
+        val dot = ax * vx + ay * vy + az * vz
+        val cx = ay * vz - az * vy
+        val cy = az * vx - ax * vz
+        val cz = ax * vy - ay * vx
+        return doubleArrayOf(
+            vx * c + cx * s + ax * dot * (1.0 - c),
+            vy * c + cy * s + ay * dot * (1.0 - c),
+            vz * c + cz * s + az * dot * (1.0 - c),
+        )
     }
 }

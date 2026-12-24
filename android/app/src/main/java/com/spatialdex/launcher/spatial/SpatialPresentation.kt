@@ -10,14 +10,20 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
+import com.spatialdex.launcher.domain.PanelContentMode
+import com.spatialdex.launcher.domain.PanelGeometryMode
 import com.spatialdex.launcher.domain.ViewReferenceFrame
+import com.spatialdex.launcher.media.PanelVideoPlayer
 
 class SpatialPresentation(
     context: Context,
     private val presentationDisplay: Display,
     private val poseProvider: () -> HeadPoseSnapshot,
     private val viewReference: () -> ViewReferenceFrame,
-) : Presentation(context, presentationDisplay), SurfaceHolder.Callback {
+    private val panelVideoPlayer: PanelVideoPlayer,
+    private val panelGeometryMode: PanelGeometryMode,
+    private val onPanelModeChanged: (PanelContentMode) -> Unit,
+) : Presentation(context, presentationDisplay), SurfaceHolder.Callback, GlassesPresentation {
 
     private lateinit var surfaceView: SurfaceView
     private var filamentScene: FilamentScene? = null
@@ -67,7 +73,11 @@ class SpatialPresentation(
                             presentationDisplay,
                             poseProvider,
                             viewReference,
-                        )
+                            panelGeometryMode = panelGeometryMode,
+                            onPanelModeChanged = onPanelModeChanged,
+                        ).also {
+                            it.bindPanelVideoPlayer(panelVideoPlayer)
+                        }
                     startFrameLoop()
                 }
                 filamentScene?.onSurfaceResize(width, height)
@@ -84,16 +94,25 @@ class SpatialPresentation(
         destroyFilamentScene()
     }
 
-    fun pauseRendering() {
+    override fun pauseRendering() {
         renderGeneration++
         stopFrameLoop()
+        filamentScene?.detachVideoSurface()
         destroyFilamentScene()
     }
+
+    override fun activatePanelVideo() {
+        filamentScene?.requestVideoActivation()
+    }
+
+    override fun wasVideoPanelActive(): Boolean =
+        filamentScene?.panelContentMode() == PanelContentMode.VideoOes
 
     private fun destroyFilamentScene() {
         val scene = filamentScene ?: return
         filamentScene = null
         try {
+            scene.detachVideoSurface()
             scene.destroy()
         } catch (t: Throwable) {
             Log.e(TAG, "Filament destroy failed", t)
