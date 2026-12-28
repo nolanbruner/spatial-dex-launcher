@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
 import android.view.Display
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -14,7 +15,10 @@ import com.spatialdex.launcher.domain.MediaPlaybackPhase
 import com.spatialdex.launcher.domain.PanelContentMode
 import com.spatialdex.launcher.media.PanelVideoPlayer
 
-/** Fullscreen video on the glasses display; ExoPlayer renders straight into the SurfaceView. */
+/**
+ * Fullscreen glasses Presentation without Filament.
+ * Producers: ExoPlayer (video) or VirtualDisplay (Desktop apps) swap on the same [SurfaceView].
+ */
 class VideoPresentation2D(
     context: Context,
     private val presentationDisplay: Display,
@@ -23,7 +27,17 @@ class VideoPresentation2D(
 ) : Presentation(context, presentationDisplay), SurfaceHolder.Callback, GlassesPresentation {
 
     private lateinit var surfaceView: SurfaceView
-    private var surfaceAttached = false
+    private var surfaceReady = false
+    private var contentMode = Content.None
+    private var pendingAppAttach: ((Surface) -> Unit)? = null
+    private var pendingAppDetach: (() -> Unit)? = null
+    private var appDetach: (() -> Unit)? = null
+
+    private enum class Content {
+        None,
+        Video,
+        App,
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,7 +45,12 @@ class VideoPresentation2D(
             WindowManager.LayoutParams.FLAG_FULLSCREEN or
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
         )
+        window?.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+        )
         surfaceView = SurfaceView(context)
+        surfaceView.setZOrderOnTop(false)
         val root =
             FrameLayout(context).apply {
                 setBackgroundColor(Color.BLACK)
@@ -49,10 +68,18 @@ class VideoPresentation2D(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        panelVideoPlayer.attachSurface(holder.surface)
-        surfaceAttached = true
-        onPanelModeChanged(PanelContentMode.Video2D)
-        Log.i(TAG, "2D video surface attached")
+        surfaceReady = true
+        flushPendingApp()
+        if (contentMode == Content.None && pendingAppAttach == null) {
+            attachVideo(holder.surface)
+        } else if (contentMode == Content.Video) {
+            attachVideo(holder.surface)
+        } else if (contentMode == Content.App) {
+            // Re-bind VirtualDisplay after surface recreate.
+            pendingAppAttach?.let { /* flushed above */ }
+                ?: Log.w(TAG, "2D app mode but no pending attach after surfaceCreated")
+        }
+        Log.i(TAG, "2D surface created mode=$contentMode")
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -60,22 +87,91 @@ class VideoPresentation2D(
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        detach()
+        surfaceReady = false
+        detachProducers()
     }
 
     override fun pauseRendering() {
-        detach()
+        detachProducers()
     }
 
-    override fun activatePanelVideo() = Unit
+    override fun activatePanelVideo() {
+        pendingAppAttach = null
+        pendingAppDetach = null
+        releaseAppProducer()
+        val surface = surfaceView.holder.surface
+        if (surfaceReady && surface.isValid) {
+            attachVideo(surface)
+        } else {
+            contentMode = Content.Video
+            Log.i(TAG, "activatePanelVideo queued (2D surface not ready)")
+        }
+    }
+
+    override fun activateAppSurface(
+        onAttach: (Surface) -> Unit,
+        onDetach: () -> Unit,
+    ) {
+        panelVideoPlayer.pause()
+        panelVideoPlayer.detachSurfaceBlocking()
+        if (contentMode == Content.Video) {
+            contentMode = Content.None
+        }
+        pendingAppAttach = onAttach
+        pendingAppDetach = onDetach
+        if (surfaceReady) {
+            flushPendingApp()
+        } else {
+            Log.i(TAG, "activateAppSurface queued (2D surface not ready)")
+        }
+    }
 
     override fun wasVideoPanelActive(): Boolean =
-        surfaceAttached && panelVideoPlayer.state.value.phase == MediaPlaybackPhase.Playing
+        contentMode == Content.Video &&
+            panelVideoPlayer.state.value.phase == MediaPlaybackPhase.Playing
 
-    private fun detach() {
-        if (!surfaceAttached) return
-        surfaceAttached = false
+    private fun flushPendingApp() {
+        val attach = pendingAppAttach ?: return
+        val detach = pendingAppDetach ?: {}
+        pendingAppAttach = null
+        pendingAppDetach = null
+        val surface = surfaceView.holder.surface
+        if (!surface.isValid) {
+            Log.e(TAG, "2D app attach aborted — invalid surface")
+            return
+        }
+        releaseAppProducer()
+        appDetach = detach
+        contentMode = Content.App
+        onPanelModeChanged(PanelContentMode.AppSurface)
+        Log.i(TAG, "2D app surface attach")
+        attach(surface)
+    }
+
+    private fun attachVideo(surface: Surface) {
+        releaseAppProducer()
+        panelVideoPlayer.attachSurface(surface)
+        contentMode = Content.Video
+        onPanelModeChanged(PanelContentMode.Video2D)
+        Log.i(TAG, "2D video surface attached")
+    }
+
+    private fun releaseAppProducer() {
+        val detach = appDetach
+        appDetach = null
+        if (detach != null) {
+            try {
+                detach()
+            } catch (t: Throwable) {
+                Log.w(TAG, "2D app detach failed", t)
+            }
+        }
+    }
+
+    private fun detachProducers() {
         panelVideoPlayer.detachSurfaceBlocking()
+        releaseAppProducer()
+        contentMode = Content.None
         onPanelModeChanged(PanelContentMode.PlaceholderSolid)
     }
 

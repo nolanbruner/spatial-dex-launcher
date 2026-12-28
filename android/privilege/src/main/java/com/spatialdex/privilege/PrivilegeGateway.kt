@@ -99,6 +99,27 @@ class PrivilegeGateway {
 
     fun isElevated(): Boolean = _status.value.tier == PrivilegeTier.ShizukuGranted
 
+    /** Run a shell command via Shizuku when elevated. */
+    fun execShell(cmd: Array<String>): Result<String> {
+        if (!isElevated()) {
+            return Result.failure(SecurityException("Shizuku not granted"))
+        }
+        return try {
+            val process = newShizukuProcess(cmd)
+            val stdout = process.inputStream.bufferedReader().use(BufferedReader::readText)
+            val stderr = process.errorStream.bufferedReader().use(BufferedReader::readText)
+            val code = process.waitFor()
+            val combined = (stdout + "\n" + stderr).trim()
+            if (code != 0) {
+                Result.failure(RuntimeException(combined.ifBlank { "exit=$code" }))
+            } else {
+                Result.success(combined)
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     /**
      * Start [app] on [displayId]. Prefers Shizuku `am start --display` (required on Samsung
      * for foreign apps); falls back to unprivileged [ActivityOptions.setLaunchDisplayId].

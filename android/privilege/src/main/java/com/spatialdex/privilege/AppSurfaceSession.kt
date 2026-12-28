@@ -47,9 +47,11 @@ class AppSurfaceSession(
             _state.value.copy(
                 displayId = id,
                 surfaceBound = true,
+                widthPx = width,
+                heightPx = height,
                 errorMessage = null,
             )
-        Log.i(TAG, "VirtualDisplay created id=$id ${width}x$height privilege=${gateway.status.value.tier}")
+        Log.i(TAG, "VirtualDisplay created id=$id ${width}x$height dpi=$densityDpi privilege=${gateway.status.value.tier}")
     }
 
     private fun createVirtualDisplay(surface: Surface): VirtualDisplay? {
@@ -140,6 +142,8 @@ class AppSurfaceSession(
 data class AppSurfaceState(
     val displayId: Int = -1,
     val surfaceBound: Boolean = false,
+    val widthPx: Int = AppSurfaceSession.DEFAULT_WIDTH,
+    val heightPx: Int = AppSurfaceSession.DEFAULT_HEIGHT,
     val packageName: String = "",
     val label: String = "",
     val errorMessage: String? = null,

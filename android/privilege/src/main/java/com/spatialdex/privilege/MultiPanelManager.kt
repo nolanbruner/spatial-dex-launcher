@@ -26,7 +26,13 @@ class MultiPanelManager(
 
     fun canOpenMore(): Boolean = sessions.size < maxPanels
 
-    fun openSlot(slotId: String, surface: Surface): AppSurfaceSession? {
+    fun openSlot(
+        slotId: String,
+        surface: Surface,
+        width: Int = AppSurfaceSession.DEFAULT_WIDTH,
+        height: Int = AppSurfaceSession.DEFAULT_HEIGHT,
+        densityDpi: Int = AppSurfaceSession.DEFAULT_DPI,
+    ): AppSurfaceSession? {
         // Remount always: drop stale VirtualDisplay before binding a new OES Surface.
         if (sessions.containsKey(slotId)) {
             closeSlot(slotId)
@@ -35,13 +41,15 @@ class MultiPanelManager(
             Log.w(TAG, "openSlot refused: already ${sessions.size}/$maxPanels")
             return null
         }
-        val session = AppSurfaceSession(context, gateway)
+        val w = width.coerceAtLeast(320)
+        val h = height.coerceAtLeast(240)
+        val session = AppSurfaceSession(context, gateway, w, h, densityDpi)
         return try {
             session.attachSurface(surface)
             sessions[slotId] = session
             if (_focusedId.value == null) _focusedId.value = slotId
             publish()
-            Log.i(TAG, "openSlot $slotId displayId=${session.state.value.displayId}")
+            Log.i(TAG, "openSlot $slotId displayId=${session.state.value.displayId} ${w}x$h@$densityDpi")
             session
         } catch (t: Throwable) {
             Log.e(TAG, "openSlot failed slot=$slotId", t)
@@ -82,8 +90,10 @@ class MultiPanelManager(
 
     fun injectOnFocused(nx: Float, ny: Float, action: Int): Boolean {
         val id = _focusedId.value ?: return false
-        val displayId = sessions[id]?.state?.value?.displayId ?: return false
-        return injector.inject(displayId, nx, ny, action)
+        val session = sessions[id] ?: return false
+        val st = session.state.value
+        val displayId = st.displayId
+        return injector.inject(displayId, nx, ny, action, st.widthPx, st.heightPx)
     }
 
     fun releaseAll() {

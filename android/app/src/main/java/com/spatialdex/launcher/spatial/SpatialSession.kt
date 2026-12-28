@@ -119,7 +119,8 @@ class SpatialSession(
     fun onPause() {
         activityResumed = false
         val mode = _panelContentMode.value
-        videoActiveBeforePause = mode == PanelContentMode.VideoOes
+        videoActiveBeforePause =
+            mode == PanelContentMode.VideoOes || mode == PanelContentMode.Video2D
         appActiveBeforePause = mode == PanelContentMode.AppSurface
         panelVideoPlayer.pause()
         panelVideoPlayer.detachSurfaceBlocking()
@@ -143,18 +144,17 @@ class SpatialSession(
 
     fun activatePanelVideo() {
         appActiveBeforePause = false
-        ensureFilamentPresentation()
+        if (_spatialMode.value) {
+            ensureFilamentPresentation()
+        }
         (presentation as? GlassesPresentation)?.activatePanelVideo()
     }
 
     fun activateAppPanel(slotId: String = PRIMARY_SLOT) {
-        if (!_spatialMode.value) {
-            Log.w(TAG, "App panel requires 3D spatial mode")
-            return
-        }
         videoActiveBeforePause = false
         panelVideoPlayer.pause()
         panelVideoPlayer.detachSurfaceBlocking()
+        ensurePresentationForDesktop()
         (presentation as? GlassesPresentation)?.activateAppSurface(
             onAttach = { surface ->
                 bindAppSurfaceSlot(slotId, surface)
@@ -166,12 +166,7 @@ class SpatialSession(
     }
 
     fun launchAppOnPanel(app: LaunchableApp, slotId: String = PRIMARY_SLOT) {
-        if (!_spatialMode.value) {
-            Log.w(TAG, "App panel requires 3D spatial mode")
-            _desktopLaunchHint.value = "Turn on 3D panel before Desktop launch"
-            return
-        }
-        ensureFilamentPresentation()
+        ensurePresentationForDesktop()
         val glasses = presentation as? GlassesPresentation
         if (glasses == null) {
             Log.e(TAG, "launchAppOnPanel: no presentation (${app.label})")
@@ -180,7 +175,8 @@ class SpatialSession(
             return
         }
         mainHandler.removeCallbacks(desktopAttachTimeout)
-        _desktopLaunchHint.value = "Opening ${app.label}…"
+        _desktopLaunchHint.value =
+            "Opening ${app.label}… (${if (_spatialMode.value) "3D" else "2D"})"
         mainHandler.postDelayed(desktopAttachTimeout, 12_000)
         videoActiveBeforePause = false
         panelVideoPlayer.pause()
@@ -197,6 +193,47 @@ class SpatialSession(
         )
     }
 
+    /** 3D Filament or 2D SurfaceView Presentation — both host Desktop VirtualDisplays. */
+    private fun ensurePresentationForDesktop() {
+        if (_spatialMode.value) {
+            ensureFilamentPresentation()
+        } else if (presentation == null || presentation?.isShowing != true) {
+            activity.runOnUiThread { showPresentation() }
+        }
+    }
+
+    /**
+     * 2D fullscreen: match HDMI physical pixels so the app fills the glasses.
+     * 3D OES panel: keep a lighter 1280×720 buffer for Filament sampling.
+     */
+    private fun virtualDisplayMetrics(): Triple<Int, Int, Int> {
+        if (_spatialMode.value) {
+            return Triple(
+                com.spatialdex.privilege.AppSurfaceSession.DEFAULT_WIDTH,
+                com.spatialdex.privilege.AppSurfaceSession.DEFAULT_HEIGHT,
+                com.spatialdex.privilege.AppSurfaceSession.DEFAULT_DPI,
+            )
+        }
+        val display = DisplayDiscovery.findPresentationDisplay(activity)
+        val mode = display?.mode
+        val w = mode?.physicalWidth?.takeIf { it > 0 }
+            ?: com.spatialdex.privilege.AppSurfaceSession.DEFAULT_WIDTH
+        val h = mode?.physicalHeight?.takeIf { it > 0 }
+            ?: com.spatialdex.privilege.AppSurfaceSession.DEFAULT_HEIGHT
+        val dpi =
+            if (display != null) {
+                val metrics = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(metrics)
+                metrics.densityDpi.takeIf { it > 0 }
+                    ?: com.spatialdex.privilege.AppSurfaceSession.DEFAULT_DPI
+            } else {
+                com.spatialdex.privilege.AppSurfaceSession.DEFAULT_DPI
+            }
+        Log.i(TAG, "2D VirtualDisplay metrics ${w}x$h@$dpi (HDMI physical)")
+        return Triple(w, h, dpi)
+    }
+
     private fun bindAppSurfaceSlot(
         slotId: String,
         surface: android.view.Surface,
@@ -204,7 +241,8 @@ class SpatialSession(
     ) {
         activity.runOnUiThread {
             Log.i(TAG, "bindAppSurfaceSlot slot=$slotId valid=${surface.isValid}")
-            val opened = multiPanelManager.openSlot(slotId, surface)
+            val (w, h, dpi) = virtualDisplayMetrics()
+            val opened = multiPanelManager.openSlot(slotId, surface, w, h, dpi)
             if (opened == null) {
                 mainHandler.removeCallbacks(desktopAttachTimeout)
                 val detail = multiPanelManager.lastOpenError ?: "max slots or VirtualDisplay failed"

@@ -188,6 +188,15 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
                 onCheckedChange = viewModel::onSpatialModeChange,
             )
         }
+        Text(
+            if (spatialMode) {
+                "Desktop apps render on the curved Filament panel."
+            } else {
+                "2D mode: Desktop apps fill HDMI fullscreen (no head tracking)."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         if (spatialMode) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
