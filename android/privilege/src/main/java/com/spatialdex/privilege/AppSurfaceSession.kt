@@ -34,6 +34,16 @@ class AppSurfaceSession(
         if (!surface.isValid) {
             throw IllegalStateException("OES Surface is not valid")
         }
+        val existing = virtualDisplay
+        if (existing != null && _state.value.displayId >= 0) {
+            if (boundSurface !== surface) {
+                existing.surface = surface
+                boundSurface = surface
+                Log.i(TAG, "VirtualDisplay retarget id=${_state.value.displayId}")
+            }
+            _state.value = _state.value.copy(surfaceBound = true, errorMessage = null)
+            return
+        }
         releaseDisplay()
         boundSurface = surface
         virtualDisplay = createVirtualDisplay(surface)
@@ -54,13 +64,39 @@ class AppSurfaceSession(
         Log.i(TAG, "VirtualDisplay created id=$id ${width}x$height dpi=$densityDpi privilege=${gateway.status.value.tier}")
     }
 
+    /** Keep the display id alive while Filament rebuilds its OES Surface. */
+    fun unbindSurface() {
+        try {
+            virtualDisplay?.surface = null
+        } catch (t: Throwable) {
+            Log.w(TAG, "VirtualDisplay unbind failed", t)
+        }
+        boundSurface = null
+        _state.value = _state.value.copy(surfaceBound = false)
+    }
+
     private fun createVirtualDisplay(surface: Surface): VirtualDisplay? {
+        // SUPPORTS_TOUCH (1<<6) / TRUSTED (1<<7) are @hide but required for injected
+        // taps to reach apps on the VirtualDisplay on modern Android.
+        val supportsTouch = 1 shl 6
+        val trusted = 1 shl 7
+        // Prefer OWN_CONTENT_ONLY (no mirror permission). PUBLIC+PRESENTATION needs
+        // CAPTURE_* / MediaProjection on Android 15+/16 and fails on S23.
+        val ownContent = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+        val presentation = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+        val publicFlag = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+        // PUBLIC + OWN_CONTENT_ONLY lets Settings child packages add windows
+        // without turning the VD into a capturable mirror (CAPTURE_*).
         val attempts =
             intArrayOf(
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                publicFlag or ownContent or presentation or supportsTouch or trusted,
+                publicFlag or ownContent or presentation or supportsTouch,
+                ownContent or presentation or supportsTouch or trusted,
+                ownContent or presentation or supportsTouch,
+                presentation or supportsTouch or trusted,
+                presentation or supportsTouch,
+                presentation,
+                ownContent,
                 0,
             )
         var lastError: Throwable? = null
@@ -132,9 +168,10 @@ class AppSurfaceSession(
 
     companion object {
         private const val TAG = "AppSurfaceSession"
-        const val DEFAULT_WIDTH = 1280
-        const val DEFAULT_HEIGHT = 720
-        const val DEFAULT_DPI = 320
+        /** Landscape desktop-ish buffer — sw≈450dp so Settings/etc. pick large layouts (not phone). */
+        const val DEFAULT_WIDTH = 1920
+        const val DEFAULT_HEIGHT = 1080
+        const val DEFAULT_DPI = 240
         const val MAX_CONCURRENT = 2
     }
 }

@@ -33,9 +33,21 @@ class MultiPanelManager(
         height: Int = AppSurfaceSession.DEFAULT_HEIGHT,
         densityDpi: Int = AppSurfaceSession.DEFAULT_DPI,
     ): AppSurfaceSession? {
-        // Remount always: drop stale VirtualDisplay before binding a new OES Surface.
-        if (sessions.containsKey(slotId)) {
-            closeSlot(slotId)
+        sessions[slotId]?.let { existing ->
+            return try {
+                existing.attachSurface(surface)
+                if (_focusedId.value == null) _focusedId.value = slotId
+                publish()
+                Log.i(
+                    TAG,
+                    "openSlot reuse $slotId displayId=${existing.state.value.displayId}",
+                )
+                existing
+            } catch (t: Throwable) {
+                Log.w(TAG, "openSlot reuse failed slot=$slotId — recreating", t)
+                closeSlot(slotId)
+                null
+            } ?: openSlot(slotId, surface, width, height, densityDpi)
         }
         if (sessions.size >= maxPanels) {
             Log.w(TAG, "openSlot refused: already ${sessions.size}/$maxPanels")
@@ -70,6 +82,12 @@ class MultiPanelManager(
         publish()
     }
 
+    /** Drop the producer surface but keep the VirtualDisplay for remount. */
+    fun unbindSlot(slotId: String) {
+        sessions[slotId]?.unbindSurface()
+        publish()
+    }
+
     fun focus(slotId: String) {
         if (sessions.containsKey(slotId)) {
             _focusedId.value = slotId
@@ -94,6 +112,48 @@ class MultiPanelManager(
         val st = session.state.value
         val displayId = st.displayId
         return injector.inject(displayId, nx, ny, action, st.widthPx, st.heightPx)
+    }
+
+    /** System mouse pointer inside the VD (panel-locked in 3D). */
+    fun hoverOnFocused(nx: Float, ny: Float): Boolean {
+        val id = _focusedId.value ?: return false
+        val session = sessions[id] ?: return false
+        val st = session.state.value
+        return injector.hoverMove(st.displayId, nx, ny, st.widthPx, st.heightPx)
+    }
+
+    /** Focused VirtualDisplay pixel size for relative mouse scaling. */
+    fun focusedSizePx(): Pair<Int, Int> {
+        val id = _focusedId.value ?: return AppSurfaceSession.DEFAULT_WIDTH to AppSurfaceSession.DEFAULT_HEIGHT
+        val st = sessions[id]?.state?.value
+        return (st?.widthPx ?: AppSurfaceSession.DEFAULT_WIDTH) to
+            (st?.heightPx ?: AppSurfaceSession.DEFAULT_HEIGHT)
+    }
+
+    /** Reliable click (shell tap) on the focused VirtualDisplay. */
+    fun tapOnFocused(nx: Float, ny: Float): Boolean {
+        val id = _focusedId.value ?: return false
+        val session = sessions[id] ?: return false
+        val st = session.state.value
+        return injector.tap(st.displayId, nx, ny, st.widthPx, st.heightPx)
+    }
+
+    fun scrollOnFocused(nx: Float, ny: Float, vScroll: Float, hScroll: Float): Boolean {
+        val id = _focusedId.value ?: return false
+        val session = sessions[id] ?: return false
+        val st = session.state.value
+        return injector.scroll(st.displayId, nx, ny, vScroll, hScroll, st.widthPx, st.heightPx)
+    }
+
+    fun focusedDisplayId(): Int {
+        val id = _focusedId.value ?: return -1
+        return sessions[id]?.state?.value?.displayId ?: -1
+    }
+
+    fun injectKeyOnFocused(event: android.view.KeyEvent): Boolean {
+        val displayId = focusedDisplayId()
+        if (displayId < 0) return false
+        return injector.injectKey(displayId, event)
     }
 
     fun releaseAll() {

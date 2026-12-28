@@ -1,22 +1,29 @@
 package com.spatialdex.launcher.ui.controller
 
-import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -42,16 +49,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.spatialdex.launcher.domain.ConnectionPhase
 import com.spatialdex.launcher.domain.MediaPlaybackPhase
 import com.spatialdex.launcher.spatial.DisplayDiscovery
 import com.spatialdex.launcher.ui.theme.XrTokens
+import com.spatialdex.privilege.InputInjector
 import com.spatialdex.privilege.PrivilegeTier
 
 @Composable
@@ -70,6 +79,7 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
     val slots by viewModel.panelSlots.collectAsState()
     val desktopHint by viewModel.desktopLaunchHint.collectAsState()
     val focused by viewModel.focusedPanelId.collectAsState()
+    val lastInject by viewModel.lastInject.collectAsState()
     val targetDisplay = DisplayDiscovery.findPresentationDisplay(context)
 
     LaunchedEffect(conn.isReady) {
@@ -86,8 +96,14 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
             .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(XrTokens.TargetGap + 12.dp),
+    ) {
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(XrTokens.TargetGap + 12.dp),
     ) {
         Text("Spatial DeX — VR Desktop Prep", style = MaterialTheme.typography.headlineSmall)
@@ -106,9 +122,9 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
             Text(
                 "Spatial output targets display ${targetDisplay.displayId} " +
                     "(${targetDisplay.name}, not id=0). Launch from the S23 screen. " +
-                    "If Samsung asks to open DeX, tap Cancel — DeX can steal HDMI and crash spatial mode. " +
-                    "Prefer DeX off; keep this app in the foreground on the phone. " +
-                    "Faint app icons in a corner are usually Samsung/VITURE phone mirroring—not this scene.",
+                    "3D Desktop: bright pointer is drawn on the Filament panel (head-tracks). " +
+                    "VD 1920×1080@240. Keep Cancel on DeX (steals HDMI). " +
+                    "Phone-chrome Settings = remounted on display 0 after HDMI flap — relaunch Desktop.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -277,55 +293,6 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
         if (apps.size > 12) {
             Text("+${apps.size - 12} more apps", style = MaterialTheme.typography.bodySmall)
         }
-        Text("Trackpad (inject to focused VirtualDisplay)", style = MaterialTheme.typography.bodyMedium)
-        var padSize by remember { mutableStateOf(IntSize.Zero) }
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(XrTokens.TrackpadHeight)
-                    .clip(RoundedCornerShape(XrTokens.PanelCorner))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(XrTokens.PanelCorner))
-                    .semantics { contentDescription = "Spatial trackpad" }
-                    .onSizeChanged { padSize = it }
-                    .pointerInput(padSize) {
-                        detectDragGestures(
-                            onDragStart = { offset ->
-                                if (padSize.width > 0 && padSize.height > 0) {
-                                    viewModel.onTrackpadMotion(
-                                        offset.x / padSize.width,
-                                        offset.y / padSize.height,
-                                        MotionEvent.ACTION_DOWN,
-                                    )
-                                }
-                            },
-                            onDragEnd = {
-                                viewModel.onTrackpadMotion(0.5f, 0.5f, MotionEvent.ACTION_UP)
-                            },
-                            onDragCancel = {
-                                viewModel.onTrackpadMotion(0.5f, 0.5f, MotionEvent.ACTION_CANCEL)
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                if (padSize.width > 0 && padSize.height > 0) {
-                                    viewModel.onTrackpadMotion(
-                                        change.position.x / padSize.width,
-                                        change.position.y / padSize.height,
-                                        MotionEvent.ACTION_MOVE,
-                                    )
-                                }
-                            },
-                        )
-                    },
-        ) {
-            Text(
-                "Drag to inject — one-handed",
-                modifier = Modifier.align(Alignment.Center),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
         HorizontalDivider()
         Text(
             "roll ${"%.1f".format(pose.rollDeg)}°  pitch ${"%.1f".format(pose.pitchDeg)}°  " +
@@ -362,6 +329,146 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
             ) {
                 Text("Grant USB permission")
             }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+
+        // Fixed trackpad — outside verticalScroll so parent can't steal drags.
+        Text("Trackpad (inject to focused VirtualDisplay)", style = MaterialTheme.typography.bodyMedium)
+        Text(
+            "privilege=${privilege.tier}  slots=${slots.size}  focused=${focused ?: "none"}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            buildString {
+                append("inject=")
+                append(if (lastInject.delivered) "ok" else "no")
+                append(" path=")
+                append(lastInject.path.name)
+                append(" display=")
+                append(lastInject.displayId)
+                if (lastInject.detail.isNotBlank()) {
+                    append(" — ")
+                    append(lastInject.detail)
+                }
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color =
+                when (lastInject.path) {
+                    InputInjector.InjectPath.Binder -> MaterialTheme.colorScheme.primary
+                    InputInjector.InjectPath.Shell -> MaterialTheme.colorScheme.tertiary
+                    InputInjector.InjectPath.LoggedOnly,
+                    InputInjector.InjectPath.NoTarget,
+                    -> MaterialTheme.colorScheme.error
+                    InputInjector.InjectPath.Idle -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+        )
+        val padCursor by viewModel.cursorUv.collectAsState()
+        var padPressed by remember { mutableStateOf(false) }
+        val density = LocalDensity.current
+        BoxWithConstraints(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .height(XrTokens.TrackpadHeight)
+                    .clip(RoundedCornerShape(XrTokens.PanelCorner))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(XrTokens.PanelCorner))
+                    .semantics { contentDescription = "Spatial trackpad" }
+                    .pointerInput(Unit) {
+                        val slop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val w = size.width.coerceAtLeast(1).toFloat()
+                            val h = size.height.coerceAtLeast(1).toFloat()
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            // Laptop trackpad: tap does NOT move cursor; drag moves relatively.
+                            var lastPos = down.position
+                            var maxDist = 0f
+                            var oneFingerDrag = false
+                            var twoFingerScroll = false
+                            var sawSecondFinger = false
+                            padPressed = true
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+                                event.changes.forEach { it.consume() }
+
+                                if (pressed.size >= 2) {
+                                    sawSecondFinger = true
+                                    twoFingerScroll = true
+                                    oneFingerDrag = false
+                                    val n = pressed.size.toFloat()
+                                    val avg =
+                                        pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / n
+                                    val prevAvg =
+                                        pressed.fold(Offset.Zero) { acc, c ->
+                                            acc + c.previousPosition
+                                        } / n
+                                    val ddy = avg.y - prevAvg.y
+                                    val ddx = avg.x - prevAvg.x
+                                    // Negative VSCROLL when finger moves down (content scrolls up).
+                                    if (kotlin.math.abs(ddy) > 0.8f || kotlin.math.abs(ddx) > 0.8f) {
+                                        viewModel.onTrackpadScroll(
+                                            vScroll = -ddy / 48f,
+                                            hScroll = -ddx / 48f,
+                                        )
+                                    }
+                                    lastPos = avg
+                                } else if (pressed.size == 1 && !sawSecondFinger) {
+                                    val change = pressed.first()
+                                    val dx = change.position.x - lastPos.x
+                                    val dy = change.position.y - lastPos.y
+                                    val fromDown = (change.position - down.position).getDistance()
+                                    maxDist = maxOf(maxDist, fromDown)
+                                    if (maxDist > slop) {
+                                        oneFingerDrag = true
+                                        // Relative cursor move only — no touch inject / no scroll.
+                                        viewModel.onTrackpadMoveRelative(dx / w, dy / h)
+                                    }
+                                    lastPos = change.position
+                                }
+
+                                val primaryUp =
+                                    event.changes.any { it.id == down.id && it.changedToUp() }
+                                val nonePressed = event.changes.none { it.pressed }
+                                if (primaryUp || nonePressed) break
+                            }
+                            when {
+                                twoFingerScroll -> Unit // scroll already injected
+                                oneFingerDrag -> Unit // cursor already moved
+                                else -> {
+                                    // Tap: click where the cursor already is — do not relocate.
+                                    viewModel.onTrackpadTapAtCursor()
+                                }
+                            }
+                            padPressed = false
+                        }
+                    },
+        ) {
+            Text(
+                "1-finger: move · tap: click · 2-finger: scroll",
+                modifier = Modifier.align(Alignment.Center),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val cursorPx = with(density) { 18.dp.toPx() }
+            val ox = (padCursor.first * constraints.maxWidth) - cursorPx / 2f
+            val oy = (padCursor.second * constraints.maxHeight) - cursorPx / 2f
+            Box(
+                modifier =
+                    Modifier
+                        .offset { IntOffset(ox.roundToInt(), oy.roundToInt()) }
+                        .size(if (padPressed) 22.dp else 18.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                padPressed -> MaterialTheme.colorScheme.primary
+                                lastInject.delivered -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.tertiary
+                            },
+                        ),
+            )
         }
     }
     }

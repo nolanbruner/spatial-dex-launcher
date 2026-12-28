@@ -2,14 +2,19 @@ package com.spatialdex.launcher.spatial
 
 import android.app.Presentation
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
 import android.view.Display
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
 import com.spatialdex.launcher.domain.PanelContentMode
 import com.spatialdex.launcher.domain.PanelGeometryMode
@@ -27,10 +32,13 @@ class SpatialPresentation(
 ) : Presentation(context, presentationDisplay), SurfaceHolder.Callback, GlassesPresentation {
 
     private lateinit var surfaceView: SurfaceView
+    private lateinit var cursorView: CursorOverlayView
     private var filamentScene: FilamentScene? = null
     private var pendingAppAttach: ((android.view.Surface) -> Unit)? = null
     private var pendingAppDetach: (() -> Unit)? = null
     private var pendingPanelVideo = false
+    private var pointerHandler: ((MotionEvent) -> Boolean)? = null
+    private var keyHandler: ((KeyEvent) -> Boolean)? = null
     // Main looper vsync: per-display Choreographer often never ticks on HDMI Presentation.
     private val choreographer: Choreographer = Choreographer.getInstance()
     private var frameLoopActive = false
@@ -47,13 +55,31 @@ class SpatialPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window?.addFlags(
-            WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-        )
+        window?.applyImmersivePresentation()
         surfaceView = SurfaceView(context)
+        surfaceView.setZOrderOnTop(false)
+        surfaceView.setZOrderMediaOverlay(false)
         surfaceView.holder.setFormat(PixelFormat.RGBA_8888)
-        setContentView(surfaceView)
+        cursorView = CursorOverlayView(context)
+        val root =
+            FrameLayout(context).apply {
+                setBackgroundColor(Color.BLACK)
+                addView(
+                    surfaceView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+                addView(
+                    cursorView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+        setContentView(root)
         surfaceView.holder.addCallback(this)
         Log.i(TAG, "Presentation on display id=${presentationDisplay.displayId} name=${presentationDisplay.name}")
     }
@@ -99,6 +125,7 @@ class SpatialPresentation(
             return
         }
         pendingPanelVideo = false
+        setCursor(0.5f, 0.5f, show = false, pressed = false)
         scene.requestVideoActivation()
     }
 
@@ -116,6 +143,50 @@ class SpatialPresentation(
             return
         }
         scene.requestAppSurfaceActivation(onAttach, onDetach)
+        setCursor(0.5f, 0.5f, show = true, pressed = false)
+    }
+
+    override fun setInputHandlers(
+        pointer: ((MotionEvent) -> Boolean)?,
+        key: ((KeyEvent) -> Boolean)?,
+    ) {
+        pointerHandler = pointer
+        keyHandler = key
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (pointerHandler?.invoke(event) == true) return true
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val mouse =
+            event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                (
+                    event.pointerCount > 0 &&
+                        event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                )
+        if (mouse && pointerHandler?.invoke(event) == true) return true
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (keyHandler?.invoke(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun setCursor(
+        normalizedX: Float,
+        normalizedY: Float,
+        show: Boolean,
+        pressed: Boolean,
+    ) {
+        // 3D: cursor lives on the Filament panel (head-tracks). Screen overlay drifts.
+        filamentScene?.setDesktopCursor(normalizedX, normalizedY, show, pressed)
+        if (::cursorView.isInitialized) {
+            cursorView.visibility = View.GONE
+            cursorView.setCursor(normalizedX, normalizedY, show = false, pressed)
+        }
     }
 
     private fun ensureFilamentScene(holder: SurfaceHolder) {

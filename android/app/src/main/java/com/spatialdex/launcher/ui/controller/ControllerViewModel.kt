@@ -1,7 +1,6 @@
 package com.spatialdex.launcher.ui.controller
 
 import android.content.Context
-import android.view.MotionEvent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.spatialdex.launcher.device.GlassesRepository
@@ -40,6 +39,7 @@ class ControllerViewModel(
     val panelSlots = spatialSession.multiPanelManager.slots
     val focusedPanelId = spatialSession.multiPanelManager.focusedId
     val desktopLaunchHint = spatialSession.desktopLaunchHint
+    val lastInject = spatialSession.inputInjector.lastPointer
 
     private val _launcherApps = MutableStateFlow<List<LaunchableApp>>(emptyList())
     val launcherApps: StateFlow<List<LaunchableApp>> = _launcherApps.asStateFlow()
@@ -50,7 +50,11 @@ class ControllerViewModel(
                 .map { it.connectionPhase }
                 .distinctUntilChanged()
                 .collect { phase ->
-                    if (phase == ConnectionPhase.Disconnected) {
+                    // Only tear panels down on a confirmed disconnect — brief USB
+                    // re-enumeration (BT mouse / hub) must not wipe the VirtualDisplay.
+                    if (phase == ConnectionPhase.Disconnected &&
+                        !repository.connection.value.usbAttached
+                    ) {
                         panelVideoPlayer.stop()
                         spatialSession.multiPanelManager.releaseAll()
                     }
@@ -148,18 +152,24 @@ class ControllerViewModel(
         spatialSession.openSecondPanelSlot()
     }
 
-    fun onTrackpadEvent(nx: Float, ny: Float, action: Int) {
-        spatialSession.injectTrackpad(nx, ny, action)
+    val cursorUv = spatialSession.cursorUv
+
+    fun onTrackpadCursor(nx: Float, ny: Float, pressed: Boolean = false) {
+        spatialSession.moveCursorOverlay(nx, ny, pressed)
     }
 
-    fun onTrackpadMotion(nx: Float, ny: Float, motionAction: Int) {
-        val action =
-            when (motionAction) {
-                MotionEvent.ACTION_DOWN -> MotionEvent.ACTION_DOWN
-                MotionEvent.ACTION_MOVE -> MotionEvent.ACTION_MOVE
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> MotionEvent.ACTION_UP
-                else -> return
-            }
-        onTrackpadEvent(nx, ny, action)
+    /** One-finger drag: move cursor relatively (no click / no scroll). */
+    fun onTrackpadMoveRelative(dxNorm: Float, dyNorm: Float) {
+        spatialSession.moveCursorRelative(dxNorm, dyNorm)
+    }
+
+    /** One-finger tap: click at current cursor (cursor stays put). */
+    fun onTrackpadTapAtCursor() {
+        spatialSession.tapAtCursor()
+    }
+
+    /** Two-finger drag: scroll under the cursor. */
+    fun onTrackpadScroll(vScroll: Float, hScroll: Float) {
+        spatialSession.scrollAtCursor(vScroll, hScroll)
     }
 }

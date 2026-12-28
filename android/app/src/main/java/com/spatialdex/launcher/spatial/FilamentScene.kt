@@ -1,11 +1,16 @@
 package com.spatialdex.launcher.spatial
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.SurfaceView
+import android.opengl.Matrix
 import com.google.android.filament.Box
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
@@ -18,10 +23,13 @@ import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
 import com.google.android.filament.SwapChain
+import com.google.android.filament.Texture
+import com.google.android.filament.TextureSampler
 import com.google.android.filament.VertexBuffer
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
 import com.google.android.filament.android.DisplayHelper
+import com.google.android.filament.android.TextureHelper
 import com.google.android.filament.gltfio.MaterialProvider
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
@@ -67,7 +75,12 @@ class FilamentScene(
 
     private val ubershaderProvider = UbershaderProvider(engine)
     private val panelEntity = EntityManager.get().create()
+    private val cursorEntity = EntityManager.get().create()
     private var placeholderMaterial: MaterialInstance? = null
+    private var cursorMaterial: MaterialInstance? = null
+    private var cursorVertexBuffer: VertexBuffer? = null
+    private var cursorIndexBuffer: IndexBuffer? = null
+    private var cursorTexture: Texture? = null
     @Volatile private var panelContentMode: PanelContentMode = PanelContentMode.PlaceholderSolid
     private var videoMaterial: Material? = null
     private var videoMaterialInstance: MaterialInstance? = null
@@ -89,6 +102,22 @@ class FilamentScene(
     /** Video OES needs U mirrored; VirtualDisplay content usually does not. */
     private var mirrorPanelU = true
 
+    /** Desktop pointer (VirtualDisplay UV). Drawn on the panel so it head-tracks in 3D. */
+    @Volatile private var cursorNx = 0.5f
+    @Volatile private var cursorNy = 0.5f
+    @Volatile private var cursorVisible = false
+    @Volatile private var cursorPressed = false
+    private var cursorInScene = false
+    private val cursorMatrix = FloatArray(16)
+
+    // Cached panel geometry for UV → world (matches buildCurvedPanel / buildFlatPanel).
+    private var panelRadius = 2.0f
+    private var panelHalfAngle = (Math.toRadians(90.0) * 0.5).toFloat()
+    private var panelCentralAngle = Math.toRadians(90.0).toFloat()
+    private var panelHalfH = 0f
+    private var panelFlatHalfW = 1.6f
+    private var panelFlatZ = -2.0f
+
     init {
         // Bright sky so a live Filament swap chain is obvious on glasses (not pure black).
         scene.skybox = Skybox.Builder().color(0.35f, 0.55f, 0.85f, 1f).build(engine)
@@ -96,7 +125,24 @@ class FilamentScene(
         camera.setLensProjection(58.0, 16.0 / 9.0, 0.1, 50.0)
         remountPanelGeometry(mirrorU = true)
         loadVideoMaterial()
+        buildCursorRenderable()
         Log.i(TAG, "Scene init geometry=$panelGeometryMode (no UiHelper)")
+    }
+
+    /**
+     * Software cursor on the desktop panel (DeX-like pointer). Samsung VirtualDisplays
+     * do not draw a system mouse pointer even when HOVER_MOVE inject succeeds.
+     */
+    fun setDesktopCursor(
+        normalizedX: Float,
+        normalizedY: Float,
+        show: Boolean,
+        pressed: Boolean = false,
+    ) {
+        cursorNx = normalizedX.coerceIn(0f, 1f)
+        cursorNy = normalizedY.coerceIn(0f, 1f)
+        cursorVisible = show
+        cursorPressed = pressed
     }
 
     private fun remountPanelGeometry(mirrorU: Boolean) {
@@ -166,6 +212,7 @@ class FilamentScene(
             return
         }
         externalPanel?.takeIf { it.ready }?.updateIfNeeded()
+        updateCursorTransform()
         HeadPoseCamera.applyWorldLock(camera, poseProvider(), viewReference())
         if (renderer.beginFrame(swap, frameTimeNanos)) {
             renderer.render(view)
@@ -174,7 +221,7 @@ class FilamentScene(
         } else {
             framesSkipped++
         }
-        if (++frameLogCounter % 120 == 0) {
+        if (++frameLogCounter % 600 == 0) {
             Log.i(
                 TAG,
                 "frames drawn=$framesDrawn skipped=$framesSkipped " +
@@ -231,6 +278,22 @@ class FilamentScene(
             return false
         }
         if (destroyed) return false
+        val livePanel = externalPanel
+        if (mode == PanelContentMode.AppSurface &&
+            panelContentMode == PanelContentMode.AppSurface &&
+            livePanel != null &&
+            livePanel.ready &&
+            livePanel.surface.isValid
+        ) {
+            val attach = appSurfaceAttach
+            if (attach != null) {
+                mainHandler.post {
+                    Log.i(TAG, "App surface already active — reusing OES")
+                    attach(livePanel.surface)
+                }
+            }
+            return true
+        }
         teardownExternalPanel(keepPlaceholder = true)
         return try {
             // Remount UVs before binding the external material (remount resets placeholder mat).
@@ -239,7 +302,26 @@ class FilamentScene(
                 PanelContentMode.AppSurface -> remountPanelGeometry(mirrorU = false)
                 else -> Unit
             }
-            val panel = ExternalPanelSurface.create(engine, videoMatInst)
+            val bufW =
+                if (mode == PanelContentMode.AppSurface) {
+                    com.spatialdex.privilege.AppSurfaceSession.DEFAULT_WIDTH
+                } else {
+                    ExternalPanelSurface.DEFAULT_BUFFER_WIDTH
+                }
+            val bufH =
+                if (mode == PanelContentMode.AppSurface) {
+                    com.spatialdex.privilege.AppSurfaceSession.DEFAULT_HEIGHT
+                } else {
+                    ExternalPanelSurface.DEFAULT_BUFFER_HEIGHT
+                }
+            val panel =
+                ExternalPanelSurface.create(
+                    engine,
+                    videoMatInst,
+                    bufferWidth = bufW,
+                    bufferHeight = bufH,
+                )
+            Log.i(TAG, "External panel buffer ${bufW}x$bufH mode=$mode")
             val rm = engine.renderableManager
             val instance = rm.getInstance(panelEntity)
             rm.setMaterialInstanceAt(instance, 0, videoMatInst)
@@ -272,7 +354,7 @@ class FilamentScene(
         externalPanel?.let { panel ->
             panel.ready = false
             panelVideoPlayer?.detachSurfaceBlocking()
-            // Drop VirtualDisplay before releasing the OES Surface it writes into.
+            // Unbind VirtualDisplay before releasing the OES Surface it writes into.
             appSurfaceDetach?.invoke()
             panel.release(engine)
         }
@@ -303,6 +385,10 @@ class FilamentScene(
         // OpenXR cylinder: total height = (centralAngle * radius) / aspectRatio
         val halfH = (centralAngle * radius) / aspectRatio * 0.5f
         val halfAngle = centralAngle * 0.5f
+        panelRadius = radius
+        panelCentralAngle = centralAngle
+        panelHalfAngle = halfAngle
+        panelHalfH = halfH
 
         val vertCount = (segments + 1) * 2
         val panelVerts = ArrayList<PanelVert>(vertCount)
@@ -349,6 +435,9 @@ class FilamentScene(
         val halfW = 1.6f
         val halfH = halfW * 9f / 16f
         val z = -2.0f
+        panelFlatHalfW = halfW
+        panelHalfH = halfH
+        panelFlatZ = z
         val uL = if (mirrorU) 1f else 0f
         val uR = if (mirrorU) 0f else 1f
         val panelVerts =
@@ -464,11 +553,267 @@ class FilamentScene(
         scene.addEntity(panelEntity)
     }
 
+    private fun buildCursorRenderable() {
+        // Canvas-baked arrow on a textured quad. Vertex-colored ubershader meshes
+        // previously rendered as a white/incomplete blob on this device.
+        val texSize = 128
+        val bitmap = Bitmap.createBitmap(texSize, texSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(android.graphics.Color.TRANSPARENT)
+        val path =
+            Path().apply {
+                moveTo(8f, 6f)
+                lineTo(8f, 92f)
+                lineTo(30f, 72f)
+                lineTo(46f, 112f)
+                lineTo(62f, 104f)
+                lineTo(44f, 66f)
+                lineTo(78f, 66f)
+                close()
+            }
+        val outline =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 8f
+                strokeJoin = Paint.Join.ROUND
+                color = 0xFF101010.toInt()
+            }
+        val fill =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = 0xFFF4F7FF.toInt()
+            }
+        canvas.drawPath(path, outline)
+        canvas.drawPath(path, fill)
+
+        val texture =
+            Texture.Builder()
+                .width(texSize)
+                .height(texSize)
+                .levels(1)
+                .sampler(Texture.Sampler.SAMPLER_2D)
+                .format(Texture.InternalFormat.SRGB8_A8)
+                .build(engine)
+        TextureHelper.setBitmap(engine, texture, 0, bitmap)
+        bitmap.recycle()
+        cursorTexture = texture
+
+        // Tip at local (0,0). Quad extends +X / -Y. Bitmap upload is top-row-first, so
+        // GL v=0 samples the bitmap top (tip).
+        val s = 0.11f
+        val stride = 24
+        val packed =
+            ByteBuffer.allocateDirect(4 * stride).order(ByteOrder.nativeOrder()).also { buf ->
+                fun vert(x: Float, y: Float, u: Float, v: Float) {
+                    buf.putFloat(x)
+                    buf.putFloat(y)
+                    buf.putFloat(0f)
+                    buf.putFloat(u)
+                    buf.putFloat(v)
+                    buf.put(0xFF.toByte())
+                    buf.put(0xFF.toByte())
+                    buf.put(0xFF.toByte())
+                    buf.put(0xFF.toByte())
+                }
+                vert(0f, 0f, 0f, 0f)
+                vert(s, 0f, 1f, 0f)
+                vert(0f, -s, 0f, 1f)
+                vert(s, -s, 1f, 1f)
+                buf.rewind()
+            }
+        val vb =
+            VertexBuffer.Builder()
+                .vertexCount(4)
+                .bufferCount(1)
+                .attribute(
+                    VertexBuffer.VertexAttribute.POSITION,
+                    0,
+                    VertexBuffer.AttributeType.FLOAT3,
+                    0,
+                    stride,
+                )
+                .attribute(
+                    VertexBuffer.VertexAttribute.UV0,
+                    0,
+                    VertexBuffer.AttributeType.FLOAT2,
+                    12,
+                    stride,
+                )
+                .attribute(
+                    VertexBuffer.VertexAttribute.UV1,
+                    0,
+                    VertexBuffer.AttributeType.FLOAT2,
+                    12,
+                    stride,
+                )
+                .attribute(
+                    VertexBuffer.VertexAttribute.COLOR,
+                    0,
+                    VertexBuffer.AttributeType.UBYTE4,
+                    20,
+                    stride,
+                )
+                .normalized(VertexBuffer.VertexAttribute.COLOR)
+                .build(engine)
+        vb.setBufferAt(engine, 0, packed)
+        cursorVertexBuffer = vb
+        val indices = shortArrayOf(0, 1, 2, 2, 1, 3)
+        val ib =
+            IndexBuffer.Builder()
+                .indexCount(indices.size)
+                .bufferType(IndexBuffer.Builder.IndexType.USHORT)
+                .build(engine)
+        ib.setBuffer(
+            engine,
+            ByteBuffer.allocateDirect(indices.size * 2).order(ByteOrder.nativeOrder()).also {
+                it.asShortBuffer().put(indices)
+                it.rewind()
+            },
+        )
+        cursorIndexBuffer = ib
+        val materialKey =
+            MaterialProvider.MaterialKey().apply {
+                unlit = true
+                doubleSided = true
+                hasBaseColorTexture = true
+                // MASK discards transparent texels so the quad does not read as a box.
+                alphaMode = 1
+            }
+        val mat =
+            checkNotNull(
+                ubershaderProvider.createMaterialInstance(materialKey, intArrayOf(), "cursor", ""),
+            ) { "cursor material failed" }
+        val sampler =
+            TextureSampler(
+                TextureSampler.MinFilter.LINEAR,
+                TextureSampler.MagFilter.LINEAR,
+                TextureSampler.WrapMode.CLAMP_TO_EDGE,
+            )
+        mat.setParameter("baseColorFactor", 1f, 1f, 1f, 1f)
+        if (mat.material.hasParameter("baseColorIndex")) {
+            mat.setParameter("baseColorIndex", 0)
+        }
+        if (mat.material.hasParameter("baseColorMap")) {
+            mat.setParameter("baseColorMap", texture, sampler)
+        } else {
+            Log.e(TAG, "cursor material missing baseColorMap — pointer will be wrong")
+        }
+        Log.i(
+            TAG,
+            "cursor material blend=${mat.material.blendingMode} " +
+                "hasMap=${mat.material.hasParameter("baseColorMap")}",
+        )
+        cursorMaterial = mat
+        val tcm = engine.transformManager
+        tcm.create(cursorEntity)
+        RenderableManager.Builder(1)
+            .boundingBox(Box(s * 0.5f, -s * 0.5f, 0f, s * 0.55f, s * 0.55f, 0.05f))
+            .material(0, mat)
+            .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib)
+            .culling(false)
+            .receiveShadows(false)
+            .castShadows(false)
+            .priority(7)
+            .build(engine, cursorEntity)
+        Matrix.setIdentityM(cursorMatrix, 0)
+        tcm.setTransform(tcm.getInstance(cursorEntity), cursorMatrix)
+    }
+
+    private fun updateCursorTransform() {
+        val want = cursorVisible && panelContentMode == PanelContentMode.AppSurface
+        if (want != cursorInScene) {
+            if (want) {
+                scene.addEntity(cursorEntity)
+                Log.i(TAG, "desktop cursor shown on panel uv=$cursorNx,$cursorNy")
+            } else {
+                scene.removeEntity(cursorEntity)
+                Log.i(TAG, "desktop cursor hidden")
+            }
+            cursorInScene = want
+        }
+        if (!want) return
+        val u = if (mirrorPanelU) 1f - cursorNx else cursorNx
+        // Inject / Android: ny=0 is top. Mesh v=1 is top (+Y).
+        val vTop = 1f - cursorNy
+        val scale = if (cursorPressed) 1.15f else 1f
+        val pt = panelUvToWorld(u, vTop)
+        // Tip (hotspot) sits on the UV; push slightly toward viewer to avoid z-fight.
+        val px = pt.x + pt.nx * 0.014f
+        val py = pt.y + pt.ny * 0.014f
+        val pz = pt.z + pt.nz * 0.014f
+        val rx = -pt.nz
+        val rz = pt.nx
+        val rLen = kotlin.math.sqrt(rx * rx + rz * rz).coerceAtLeast(1e-4f)
+        val rxi = (rx / rLen) * scale
+        val rzi = (rz / rLen) * scale
+        Matrix.setIdentityM(cursorMatrix, 0)
+        cursorMatrix[0] = rxi
+        cursorMatrix[2] = rzi
+        cursorMatrix[5] = scale
+        cursorMatrix[8] = -pt.nx * scale
+        cursorMatrix[9] = -pt.ny * scale
+        cursorMatrix[10] = -pt.nz * scale
+        cursorMatrix[12] = px
+        cursorMatrix[13] = py
+        cursorMatrix[14] = pz
+        val tcm = engine.transformManager
+        val inst = tcm.getInstance(cursorEntity)
+        if (inst != 0) tcm.setTransform(inst, cursorMatrix)
+        cursorMaterial?.setParameter(
+            "baseColorFactor",
+            if (cursorPressed) 0.75f else 1f,
+            if (cursorPressed) 0.90f else 1f,
+            1f,
+            1f,
+        )
+    }
+
+    private data class WorldPoint(
+        val x: Float,
+        val y: Float,
+        val z: Float,
+        val nx: Float,
+        val ny: Float,
+        val nz: Float,
+    )
+
+    private fun panelUvToWorld(u: Float, v: Float): WorldPoint {
+        val y = -panelHalfH + v * (2f * panelHalfH)
+        return when (panelGeometryMode) {
+            PanelGeometryMode.Curved -> {
+                val a = -panelHalfAngle + u * panelCentralAngle
+                val x = sin(a.toDouble()).toFloat() * panelRadius
+                val z = -cos(a.toDouble()).toFloat() * panelRadius
+                // Normal toward viewer (origin).
+                val nx = -sin(a.toDouble()).toFloat()
+                val nz = cos(a.toDouble()).toFloat()
+                WorldPoint(x, y, z, nx, 0f, nz)
+            }
+            PanelGeometryMode.FlatDebug -> {
+                val x = -panelFlatHalfW + u * (2f * panelFlatHalfW)
+                WorldPoint(x, y, panelFlatZ, 0f, 0f, 1f)
+            }
+        }
+    }
+
     fun destroy() {
         if (destroyed) return
         destroyed = true
         detachVideoSurface()
         teardownExternalPanel(keepPlaceholder = false)
+        if (cursorInScene) {
+            scene.removeEntity(cursorEntity)
+            cursorInScene = false
+        }
+        cursorMaterial?.let { engine.destroyMaterialInstance(it) }
+        cursorMaterial = null
+        cursorVertexBuffer?.let { engine.destroyVertexBuffer(it) }
+        cursorVertexBuffer = null
+        cursorIndexBuffer?.let { engine.destroyIndexBuffer(it) }
+        cursorIndexBuffer = null
+        cursorTexture?.let { engine.destroyTexture(it) }
+        cursorTexture = null
+        EntityManager.get().destroy(cursorEntity)
         videoMaterialInstance?.let { engine.destroyMaterialInstance(it) }
         videoMaterialInstance = null
         videoMaterial?.let { engine.destroyMaterial(it) }

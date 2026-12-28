@@ -32,6 +32,9 @@ class GlassesRepository(
     private var poseJob: Job? = null
     private var lastPoseFreshNanos = 0L
     private var lastPoseFingerprint = ""
+    private var usbStarted = false
+    private var teardownJob: Job? = null
+    private var detachDebounceJob: Job? = null
 
     private val _connection = MutableStateFlow(GlassesConnection())
     val connection: StateFlow<GlassesConnection> = _connection.asStateFlow()
@@ -46,19 +49,34 @@ class GlassesRepository(
 
     fun start() {
         if (useMock) {
+            if (_connection.value.sdkHandleAlive) return
             startMockSession()
             return
         }
         usb.setListener(this)
-        usb.start()
+        if (!usbStarted) {
+            usb.start()
+            usbStarted = true
+        }
+        usb.refreshAttached()
         updateConnection { it.copy(usbAttached = usb.usbAttached.value) }
+        // Idempotent while the SDK handle is actually alive / opening.
+        if (_connection.value.sdkHandleAlive ||
+            _connection.value.connectionPhase == ConnectionPhase.Opening
+        ) {
+            return
+        }
+        // Recover after false USB detach (BT mouse / hub re-enumerate) or cold start.
         usb.findVitureDevice()?.let { onDeviceAttached(it) }
     }
 
     fun stop() {
         poseJob?.cancel()
         teardownSdk()
-        usb.stop()
+        if (usbStarted) {
+            usb.stop()
+            usbStarted = false
+        }
     }
 
     /** Activity pause: release IMU stream while keeping the SDK handle open. */
@@ -110,6 +128,14 @@ class GlassesRepository(
     }
 
     override fun onDeviceAttached(device: UsbDevice) {
+        detachDebounceJob?.cancel()
+        detachDebounceJob = null
+        if (_connection.value.sdkHandleAlive &&
+            _connection.value.productId == device.productId
+        ) {
+            updateConnection { it.copy(usbAttached = true) }
+            return
+        }
         updateConnection {
             it.copy(
                 usbAttached = true,
@@ -121,18 +147,39 @@ class GlassesRepository(
     }
 
     override fun onDeviceDetached(device: UsbDevice) {
-        teardownSdk()
-        updateConnection {
-            GlassesConnection(
-                usbAttached = false,
-                connectionPhase = ConnectionPhase.Disconnected,
-                displayAvailable = it.displayAvailable,
-            )
-        }
-        _pose.value = HeadPoseSnapshot.Stale
+        // BT mice / USB hubs often re-enumerate and emit a brief DETACHED for the glasses.
+        // Debounce before tearing the SDK down so the session survives.
+        detachDebounceJob?.cancel()
+        detachDebounceJob =
+            scope.launch(Dispatchers.IO) {
+                delay(1_500)
+                val stillGone = usb.findVitureDevice() == null
+                if (!stillGone) {
+                    usb.refreshAttached()
+                    updateConnection { it.copy(usbAttached = true) }
+                    if (!_connection.value.sdkHandleAlive) {
+                        usb.findVitureDevice()?.let { onDeviceAttached(it) }
+                    }
+                    return@launch
+                }
+                teardownSdk()
+                updateConnection {
+                    GlassesConnection(
+                        usbAttached = false,
+                        connectionPhase = ConnectionPhase.Disconnected,
+                        displayAvailable = it.displayAvailable,
+                    )
+                }
+                _pose.value = HeadPoseSnapshot.Stale
+            }
     }
 
     override fun onPermissionGranted(device: UsbDevice, conn: UsbDeviceConnection) {
+        if (_connection.value.sdkHandleAlive) {
+            // Already open — keep existing handle (avoid Pure virtual destroy race).
+            conn.close()
+            return
+        }
         usbConnection = conn
         updateConnection {
             it.copy(permissionGranted = true, connectionPhase = ConnectionPhase.Opening)
@@ -145,6 +192,9 @@ class GlassesRepository(
     }
 
     private suspend fun openSdk(device: UsbDevice, conn: UsbDeviceConnection) {
+        // Finish any in-flight teardown before creating a new handle.
+        teardownJob?.join()
+        teardownJob = null
         val fd = conn.fileDescriptor
         if (!VitureGlassesBridge.create(device.productId, fd)) {
             updateConnection { it.copy(connectionPhase = ConnectionPhase.Error) }
@@ -213,17 +263,21 @@ class GlassesRepository(
 
     private fun teardownSdk() {
         poseJob?.cancel()
-        scope.launch(Dispatchers.IO) {
-            VitureGlassesBridge.closeImuPoseStream()
-            VitureGlassesBridge.stop()
-            VitureGlassesBridge.shutdown()
-            VitureGlassesBridge.destroy()
-            usbConnection?.close()
-            usbConnection = null
-        }
+        poseJob = null
         updateConnection {
             it.copy(sdkHandleAlive = false, permissionGranted = false, connectionPhase = ConnectionPhase.Disconnected)
         }
+        val existing = teardownJob
+        teardownJob =
+            scope.launch(Dispatchers.IO) {
+                existing?.join()
+                VitureGlassesBridge.closeImuPoseStream()
+                VitureGlassesBridge.stop()
+                VitureGlassesBridge.shutdown()
+                VitureGlassesBridge.destroy()
+                usbConnection?.close()
+                usbConnection = null
+            }
     }
 
     private inline fun updateConnection(transform: (GlassesConnection) -> GlassesConnection) {

@@ -25,6 +25,6 @@ object XrTokens {
     /** Spatial panel corner radius (orbiter / floating panel) */
     val PanelCorner: Dp = 28.dp
 
-    /** Preferred touch/dwell pad height */
-    val TrackpadHeight: Dp = 168.dp
+    /** Preferred touch/dwell pad height — tall enough that chrome below doesn’t crowd it */
+    val TrackpadHeight: Dp = 280.dp
 }
