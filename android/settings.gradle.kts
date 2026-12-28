@@ -24,3 +24,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "spatial-dex-launcher"
 include(":app")
+include(":privilege")

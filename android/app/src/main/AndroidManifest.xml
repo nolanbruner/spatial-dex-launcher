@@ -4,11 +4,18 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
+        android:name=".SpatialDexApplication"
         android:allowBackup="true"
         android:extractNativeLibs="true"
         android:label="Spatial DeX"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault">
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

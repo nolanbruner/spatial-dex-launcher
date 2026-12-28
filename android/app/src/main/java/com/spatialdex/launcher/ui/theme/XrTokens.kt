@@ -1,0 +1,30 @@
+package com.spatialdex.launcher.ui.theme
+
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Material 3 XR accessibility tokens
+ * (@see https://m3.material.io/foundations/xr/design/accessibility)
+ */
+object XrTokens {
+    /** Interactive target ≥ 56×56 dp */
+    val MinTarget: Dp = 56.dp
+
+    /** Visual affordance ≥ 48×48 dp */
+    val MinAffordance: Dp = 48.dp
+
+    /** Target offset between interactive elements */
+    val TargetGap: Dp = 4.dp
+
+    /** Minimum body text for passthrough legibility */
+    val BodyMin: TextUnit = 14.sp
+
+    /** Spatial panel corner radius (orbiter / floating panel) */
+    val PanelCorner: Dp = 28.dp
+
+    /** Preferred touch/dwell pad height */
+    val TrackpadHeight: Dp = 168.dp
+}

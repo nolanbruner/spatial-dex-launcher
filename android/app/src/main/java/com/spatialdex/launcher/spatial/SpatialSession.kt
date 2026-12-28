@@ -12,6 +12,10 @@ import com.spatialdex.launcher.domain.PanelContentMode
 import com.spatialdex.launcher.domain.PanelGeometryMode
 import com.spatialdex.launcher.domain.ViewReferenceFrame
 import com.spatialdex.launcher.media.PanelVideoPlayer
+import com.spatialdex.privilege.InputInjector
+import com.spatialdex.privilege.LaunchableApp
+import com.spatialdex.privilege.MultiPanelManager
+import com.spatialdex.privilege.PrivilegeGateway
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +33,11 @@ class SpatialSession(
     private val displayManager =
         activity.getSystemService(DisplayManager::class.java)
 
+    val privilegeGateway = PrivilegeGateway()
+    val inputInjector = InputInjector(privilegeGateway)
+    val multiPanelManager =
+        MultiPanelManager(activity.applicationContext, privilegeGateway, inputInjector)
+
     private val _viewReference = MutableStateFlow(ViewReferenceFrame())
     val viewReference: StateFlow<ViewReferenceFrame> = _viewReference.asStateFlow()
 
@@ -41,16 +50,35 @@ class SpatialSession(
     private val _debugFlatPanel = MutableStateFlow(false)
     val debugFlatPanel: StateFlow<Boolean> = _debugFlatPanel.asStateFlow()
 
-    private val _spatialMode = MutableStateFlow(false)
+    /** 3D Filament panel is the default; 2D remains a debug fallback. */
+    private val _spatialMode = MutableStateFlow(true)
     val spatialMode: StateFlow<Boolean> = _spatialMode.asStateFlow()
+
+    private val _desktopLaunchHint = MutableStateFlow<String?>(null)
+    val desktopLaunchHint: StateFlow<String?> = _desktopLaunchHint.asStateFlow()
+
+    fun clearDesktopLaunchHint() {
+        _desktopLaunchHint.value = null
+    }
 
     private var presentation: Presentation? = null
     private var presentationDisplayId: Int = Display.INVALID_DISPLAY
     private var imuPausedForActivity = false
     private var activityResumed = false
     private var videoActiveBeforePause = false
+    private var appActiveBeforePause = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val desktopAttachTimeout =
+        Runnable {
+            if (_desktopLaunchHint.value?.startsWith("Opening") == true) {
+                _desktopLaunchHint.value =
+                    "Panel attach timed out — Recenter, toggle 3D, or reconnect USB"
+            }
+        }
 
     fun start() {
+        privilegeGateway.start()
         displayManager.registerDisplayListener(this, Handler(Looper.getMainLooper()))
         refreshDisplay()
         repository.connection
@@ -67,6 +95,8 @@ class SpatialSession(
     }
 
     fun stop() {
+        multiPanelManager.releaseAll()
+        privilegeGateway.stop()
         displayManager.unregisterDisplayListener(this)
         dismissPresentation()
     }
@@ -88,12 +118,22 @@ class SpatialSession(
 
     fun onPause() {
         activityResumed = false
-        videoActiveBeforePause = (presentation as? GlassesPresentation)?.wasVideoPanelActive() == true
+        val mode = _panelContentMode.value
+        videoActiveBeforePause = mode == PanelContentMode.VideoOes
+        appActiveBeforePause = mode == PanelContentMode.AppSurface
         panelVideoPlayer.pause()
         panelVideoPlayer.detachSurfaceBlocking()
-        dismissPresentation()
-        repository.pauseImuForActivity()
-        imuPausedForActivity = true
+        // Keep Presentation + VirtualDisplay + IMU while glasses session is up.
+        // Launching Settings on the VD can briefly pause the Activity; tearing down
+        // here kills head tracking and the desktop panel.
+        val glassesUp = presentation?.isShowing == true
+        if (!glassesUp) {
+            multiPanelManager.releaseAll()
+            repository.pauseImuForActivity()
+            imuPausedForActivity = true
+        } else {
+            Log.i(TAG, "onPause with Presentation still showing — keeping IMU + panel slots")
+        }
     }
 
     fun recenter(poseProvider: () -> com.spatialdex.launcher.domain.HeadPoseSnapshot) {
@@ -102,8 +142,124 @@ class SpatialSession(
     }
 
     fun activatePanelVideo() {
+        appActiveBeforePause = false
+        ensureFilamentPresentation()
         (presentation as? GlassesPresentation)?.activatePanelVideo()
     }
+
+    fun activateAppPanel(slotId: String = PRIMARY_SLOT) {
+        if (!_spatialMode.value) {
+            Log.w(TAG, "App panel requires 3D spatial mode")
+            return
+        }
+        videoActiveBeforePause = false
+        panelVideoPlayer.pause()
+        panelVideoPlayer.detachSurfaceBlocking()
+        (presentation as? GlassesPresentation)?.activateAppSurface(
+            onAttach = { surface ->
+                bindAppSurfaceSlot(slotId, surface)
+            },
+            onDetach = {
+                activity.runOnUiThread { multiPanelManager.closeSlot(slotId) }
+            },
+        )
+    }
+
+    fun launchAppOnPanel(app: LaunchableApp, slotId: String = PRIMARY_SLOT) {
+        if (!_spatialMode.value) {
+            Log.w(TAG, "App panel requires 3D spatial mode")
+            _desktopLaunchHint.value = "Turn on 3D panel before Desktop launch"
+            return
+        }
+        ensureFilamentPresentation()
+        val glasses = presentation as? GlassesPresentation
+        if (glasses == null) {
+            Log.e(TAG, "launchAppOnPanel: no presentation (${app.label})")
+            _desktopLaunchHint.value = "Glasses display not ready — reconnect USB / cancel DeX"
+            refreshDisplay()
+            return
+        }
+        mainHandler.removeCallbacks(desktopAttachTimeout)
+        _desktopLaunchHint.value = "Opening ${app.label}…"
+        mainHandler.postDelayed(desktopAttachTimeout, 12_000)
+        videoActiveBeforePause = false
+        panelVideoPlayer.pause()
+        panelVideoPlayer.detachSurfaceBlocking()
+        glasses.activateAppSurface(
+            onAttach = { surface ->
+                bindAppSurfaceSlot(slotId, surface) {
+                    multiPanelManager.launchOn(slotId, app)
+                }
+            },
+            onDetach = {
+                activity.runOnUiThread { multiPanelManager.closeSlot(slotId) }
+            },
+        )
+    }
+
+    private fun bindAppSurfaceSlot(
+        slotId: String,
+        surface: android.view.Surface,
+        afterOpen: () -> Unit = {},
+    ) {
+        activity.runOnUiThread {
+            Log.i(TAG, "bindAppSurfaceSlot slot=$slotId valid=${surface.isValid}")
+            val opened = multiPanelManager.openSlot(slotId, surface)
+            if (opened == null) {
+                mainHandler.removeCallbacks(desktopAttachTimeout)
+                val detail = multiPanelManager.lastOpenError ?: "max slots or VirtualDisplay failed"
+                _desktopLaunchHint.value = "Panel slot failed: $detail"
+                Log.e(TAG, "bindAppSurfaceSlot failed: $detail")
+                return@runOnUiThread
+            }
+            multiPanelManager.focus(slotId)
+            afterOpen()
+            mainHandler.removeCallbacks(desktopAttachTimeout)
+            val slotErr =
+                multiPanelManager.slots.value
+                    .firstOrNull { it.id == slotId }
+                    ?.errorMessage
+            _desktopLaunchHint.value = slotErr
+            // Ensure pose stream is alive after elevated launch / brief Activity pauses.
+            if (imuPausedForActivity || repository.pose.value.source ==
+                com.spatialdex.launcher.domain.PoseSource.Stale
+            ) {
+                repository.resumeImuForActivity()
+                imuPausedForActivity = false
+            }
+        }
+    }
+
+    private fun ensureFilamentPresentation() {
+        if (!_spatialMode.value) return
+        if (!canPresent()) return
+        if (DisplayDiscovery.findPresentationDisplay(activity) == null) return
+        val spatial = presentation as? SpatialPresentation
+        if (spatial != null && spatial.isShowing && spatial.isFilamentPipelineReady()) return
+        activity.runOnUiThread {
+            when {
+                spatial != null && spatial.isShowing && !spatial.isFilamentPipelineReady() -> {
+                    Log.w(TAG, "ensureFilamentPresentation: rebuilding dead Filament scene")
+                    restartPresentation()
+                }
+                presentation == null || presentation?.isShowing != true -> {
+                    Log.w(TAG, "ensureFilamentPresentation: showing presentation")
+                    showPresentation()
+                }
+            }
+        }
+    }
+
+    fun openSecondPanelSlot(): Boolean {
+        if (!multiPanelManager.canOpenMore()) return false
+        // Second slot shares the same Filament surface in this slice; focus/budget only.
+        // Full dual-mesh arrives when Filament hosts two entities.
+        multiPanelManager.focus(SECONDARY_SLOT)
+        return true
+    }
+
+    fun injectTrackpad(nx: Float, ny: Float, action: Int): Boolean =
+        multiPanelManager.injectOnFocused(nx, ny, action)
 
     fun setSpatialMode(enabled: Boolean) {
         if (_spatialMode.value == enabled) return
@@ -169,6 +325,11 @@ class SpatialSession(
         if (!canPresent()) return
         val display: Display = DisplayDiscovery.findPresentationDisplay(activity) ?: return
         if (presentation?.isShowing == true && presentationDisplayId == display.displayId) return
+        Log.i(
+            TAG,
+            "showPresentation mode=${if (_spatialMode.value) "3D" else "2D"} " +
+                "display=${display.displayId} ${display.name}",
+        )
         dismissPresentation()
         presentationDisplayId = display.displayId
         val onModeChanged: (PanelContentMode) -> Unit = { mode -> _panelContentMode.value = mode }
@@ -189,11 +350,13 @@ class SpatialSession(
         presentation = pres
         try {
             pres.show()
+            Log.i(TAG, "Presentation.show ok 3D=${_spatialMode.value}")
             if (videoActiveBeforePause) {
                 (pres as GlassesPresentation).activatePanelVideo()
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Presentation.show failed on display ${display.displayId}", t)
+            Log.e("SpatialDex", "Presentation.show failed: ${t.message}")
             presentation = null
             presentationDisplayId = Display.INVALID_DISPLAY
         }
@@ -209,6 +372,7 @@ class SpatialSession(
         } catch (t: Throwable) {
             Log.e(TAG, "Presentation.dismiss failed", t)
         }
+        multiPanelManager.releaseAll()
     }
 
     override fun onDisplayAdded(displayId: Int) {
@@ -233,5 +397,7 @@ class SpatialSession(
 
     companion object {
         private const val TAG = "SpatialSession"
+        const val PRIMARY_SLOT = "panel-a"
+        const val SECONDARY_SLOT = "panel-b"
     }
 }

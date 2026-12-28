@@ -1,6 +1,7 @@
 package com.spatialdex.launcher.spatial
 
-import android.graphics.SurfaceTexture
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Display
 import android.view.Surface
@@ -9,7 +10,6 @@ import com.google.android.filament.Box
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
-import com.google.android.filament.Fence
 import com.google.android.filament.IndexBuffer
 import com.google.android.filament.Material
 import com.google.android.filament.MaterialInstance
@@ -17,15 +17,11 @@ import com.google.android.filament.RenderableManager
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
-import com.google.android.filament.Stream
 import com.google.android.filament.SwapChain
-import com.google.android.filament.Texture
-import com.google.android.filament.TextureSampler
 import com.google.android.filament.VertexBuffer
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
 import com.google.android.filament.android.DisplayHelper
-import com.google.android.filament.android.UiHelper
 import com.google.android.filament.gltfio.MaterialProvider
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.spatialdex.launcher.domain.HeadPoseSnapshot
@@ -50,11 +46,11 @@ class FilamentScene(
     private val panelGeometryMode: PanelGeometryMode = PanelGeometryMode.Curved,
     private val onPanelModeChanged: (PanelContentMode) -> Unit = {},
 ) {
-    init {
-        FilamentInit.ensureLoaded()
-    }
-
-    val engine: Engine = Engine.create()
+    val engine: Engine =
+        run {
+            FilamentInit.ensureLoaded()
+            Engine.create()
+        }
     private val renderer: Renderer = engine.createRenderer()
     val scene: Scene = engine.createScene()
     val camera: Camera =
@@ -75,29 +71,46 @@ class FilamentScene(
     @Volatile private var panelContentMode: PanelContentMode = PanelContentMode.PlaceholderSolid
     private var videoMaterial: Material? = null
     private var videoMaterialInstance: MaterialInstance? = null
-    private var oesVideo: OesVideoSurface? = null
+    private var externalPanel: ExternalPanelSurface? = null
     private var panelVideoPlayer: PanelVideoPlayer? = null
+    private var appSurfaceAttach: ((Surface) -> Unit)? = null
+    private var appSurfaceDetach: (() -> Unit)? = null
     @Volatile private var pendingVideoActivation = false
+    @Volatile private var pendingAppActivation = false
     @Volatile private var destroyed = false
 
     private val displayHelper = DisplayHelper(surfaceView.context)
-    private val uiHelper =
-        UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK).apply {
-            renderCallback = SurfaceCallback()
-            attachTo(surfaceView)
-        }
+    // Presentation owns SurfaceHolder; do not also attach UiHelper (double-owner → black HDMI).
     private var swapChain: SwapChain? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var frameLogCounter = 0
+    private var framesDrawn = 0
+    private var framesSkipped = 0
+    /** Video OES needs U mirrored; VirtualDisplay content usually does not. */
+    private var mirrorPanelU = true
 
     init {
-        scene.skybox = Skybox.Builder().color(0.12f, 0.14f, 0.22f, 1f).build(engine)
+        // Bright sky so a live Filament swap chain is obvious on glasses (not pure black).
+        scene.skybox = Skybox.Builder().color(0.35f, 0.55f, 0.85f, 1f).build(engine)
         // Slightly wider than 45° so the cylindrical panel reads as one screen, not two facets.
         camera.setLensProjection(58.0, 16.0 / 9.0, 0.1, 50.0)
-        when (panelGeometryMode) {
-            PanelGeometryMode.Curved -> buildCurvedPanel()
-            PanelGeometryMode.FlatDebug -> buildFlatPanel()
-        }
+        remountPanelGeometry(mirrorU = true)
         loadVideoMaterial()
-        Log.i(TAG, "Scene init geometry=$panelGeometryMode")
+        Log.i(TAG, "Scene init geometry=$panelGeometryMode (no UiHelper)")
+    }
+
+    private fun remountPanelGeometry(mirrorU: Boolean) {
+        mirrorPanelU = mirrorU
+        when (panelGeometryMode) {
+            PanelGeometryMode.Curved -> buildCurvedPanel(mirrorU)
+            PanelGeometryMode.FlatDebug -> buildFlatPanel(mirrorU)
+        }
+    }
+
+    fun isRenderReady(): Boolean = !destroyed && swapChain != null
+
+    fun bindPresentationSurface(surface: Surface) {
+        bindSwapChain(surface)
     }
 
     fun bindPanelVideoPlayer(player: PanelVideoPlayer) {
@@ -105,10 +118,33 @@ class FilamentScene(
     }
 
     fun requestVideoActivation() {
+        pendingAppActivation = false
         pendingVideoActivation = true
+        scheduleDrainActivations()
+    }
+
+    fun requestAppSurfaceActivation(
+        onAttach: (Surface) -> Unit,
+        onDetach: () -> Unit,
+    ) {
+        pendingVideoActivation = false
+        appSurfaceAttach = onAttach
+        appSurfaceDetach = onDetach
+        pendingAppActivation = true
+        Log.i(TAG, "requestAppSurfaceActivation queued swap=${swapChain != null}")
+        scheduleDrainActivations()
+    }
+
+    private fun scheduleDrainActivations() {
+        if (destroyed) return
+        surfaceView.post {
+            if (!destroyed) drainPendingActivations()
+        }
     }
 
     fun panelContentMode(): PanelContentMode = panelContentMode
+
+    fun externalPanelSurface(): ExternalPanelSurface? = externalPanel
 
     fun onSurfaceResize(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
@@ -118,22 +154,57 @@ class FilamentScene(
     }
 
     fun onFrame(frameTimeNanos: Long) {
-        if (destroyed || !uiHelper.isReadyToRender) return
-        val swap = swapChain ?: return
-        if (pendingVideoActivation && panelContentMode == PanelContentMode.PlaceholderSolid) {
-            pendingVideoActivation = false
-            activateVideoPipeline()
+        if (destroyed) return
+        if (pendingVideoActivation || pendingAppActivation) {
+            drainPendingActivations()
         }
+        val swap = swapChain
+        if (swap == null) {
+            if (++frameLogCounter % 120 == 1) {
+                Log.w(TAG, "onFrame: no SwapChain yet (HDMI Presentation surface not bound)")
+            }
+            return
+        }
+        externalPanel?.takeIf { it.ready }?.updateIfNeeded()
         HeadPoseCamera.applyWorldLock(camera, poseProvider(), viewReference())
         if (renderer.beginFrame(swap, frameTimeNanos)) {
             renderer.render(view)
             renderer.endFrame()
+            framesDrawn++
+        } else {
+            framesSkipped++
+        }
+        if (++frameLogCounter % 120 == 0) {
+            Log.i(
+                TAG,
+                "frames drawn=$framesDrawn skipped=$framesSkipped " +
+                    "viewport=${view.viewport.width}x${view.viewport.height} " +
+                    "display=${presentationDisplay.displayId}",
+            )
+            Log.i(
+                "SpatialDex",
+                "Filament drawing display=${presentationDisplay.displayId} " +
+                    "drawn=$framesDrawn skipped=$framesSkipped",
+            )
+        }
+    }
+
+    private fun drainPendingActivations() {
+        if (destroyed || swapChain == null) return
+        if (pendingVideoActivation && activateExternalPipeline(PanelContentMode.VideoOes)) {
+            pendingVideoActivation = false
+        }
+        if (pendingAppActivation && activateExternalPipeline(PanelContentMode.AppSurface)) {
+            pendingAppActivation = false
         }
     }
 
     fun detachVideoSurface() {
         panelVideoPlayer?.pause()
         panelVideoPlayer?.detachSurfaceBlocking()
+        appSurfaceDetach?.let { detach ->
+            mainHandler.post { detach() }
+        }
     }
 
     private fun loadVideoMaterial() {
@@ -153,52 +224,59 @@ class FilamentScene(
         }
     }
 
-    private fun activateVideoPipeline() {
-        val videoMatInst = videoMaterialInstance ?: return
-        if (destroyed) return
-        teardownOesVideo(keepPlaceholder = true)
-        try {
-            val surfaceTexture = SurfaceTexture(0).also { it.detachFromGLContext() }
-            val surface = Surface(surfaceTexture)
-            val stream = Stream.Builder().stream(surfaceTexture).build(engine)
-            val texture =
-                Texture.Builder()
-                    .sampler(Texture.Sampler.SAMPLER_EXTERNAL)
-                    .format(Texture.InternalFormat.RGB8)
-                    .build(engine)
-            texture.setExternalStream(engine, stream)
-            val sampler =
-                TextureSampler(
-                    TextureSampler.MinFilter.LINEAR,
-                    TextureSampler.MagFilter.LINEAR,
-                    TextureSampler.WrapMode.CLAMP_TO_EDGE,
-                )
-            videoMatInst.setParameter("videoTexture", texture, sampler)
+    private fun activateExternalPipeline(mode: PanelContentMode): Boolean {
+        val videoMatInst = videoMaterialInstance
+        if (videoMatInst == null) {
+            Log.w(TAG, "External pipeline not ready (video material missing) mode=$mode")
+            return false
+        }
+        if (destroyed) return false
+        teardownExternalPanel(keepPlaceholder = true)
+        return try {
+            // Remount UVs before binding the external material (remount resets placeholder mat).
+            when (mode) {
+                PanelContentMode.VideoOes -> remountPanelGeometry(mirrorU = true)
+                PanelContentMode.AppSurface -> remountPanelGeometry(mirrorU = false)
+                else -> Unit
+            }
+            val panel = ExternalPanelSurface.create(engine, videoMatInst)
             val rm = engine.renderableManager
             val instance = rm.getInstance(panelEntity)
             rm.setMaterialInstanceAt(instance, 0, videoMatInst)
-            oesVideo =
-                OesVideoSurface(surfaceTexture, surface, stream, texture, ready = true).also {
-                    Log.i(TAG, "OES video surface ready geometry=$panelGeometryMode")
-                }
-            panelContentMode = PanelContentMode.VideoOes
+            externalPanel = panel
+            panelContentMode = mode
             onPanelModeChanged(panelContentMode)
-            panelVideoPlayer?.attachSurface(surface)
+            when (mode) {
+                PanelContentMode.VideoOes ->
+                    mainHandler.post { panelVideoPlayer?.attachSurface(panel.surface) }
+                PanelContentMode.AppSurface -> {
+                    val attach = appSurfaceAttach
+                    if (attach != null) {
+                        mainHandler.post {
+                            Log.i(TAG, "App surface attach on main")
+                            attach(panel.surface)
+                        }
+                    }
+                }
+                else -> Unit
+            }
+            Log.i(TAG, "External panel ready mode=$mode geometry=$panelGeometryMode")
+            true
         } catch (t: Throwable) {
-            Log.e(TAG, "activateVideoPipeline failed", t)
+            Log.e(TAG, "activateExternalPipeline failed mode=$mode", t)
+            false
         }
     }
 
-    private fun teardownOesVideo(keepPlaceholder: Boolean) {
-        oesVideo?.let { oes ->
-            oes.ready = false
+    private fun teardownExternalPanel(keepPlaceholder: Boolean) {
+        externalPanel?.let { panel ->
+            panel.ready = false
             panelVideoPlayer?.detachSurfaceBlocking()
-            oes.surface.release()
-            oes.surfaceTexture.release()
-            engine.destroyStream(oes.filamentStream)
-            engine.destroyTexture(oes.filamentTexture)
+            // Drop VirtualDisplay before releasing the OES Surface it writes into.
+            appSurfaceDetach?.invoke()
+            panel.release(engine)
         }
-        oesVideo = null
+        externalPanel = null
         val placeholder = placeholderMaterial
         if (keepPlaceholder && placeholder != null) {
             val rm = engine.renderableManager
@@ -215,8 +293,9 @@ class FilamentScene(
      * OpenXR-style cylinder (same mapping as DisplayXR / XrCompositionLayerCylinderKHR):
      * x=sin(a)*r, z=-cos(a)*r, height=(centralAngle*r)/aspectRatio.
      * U continuous along the arc; V flipped for OES (bottom=1, top=0).
+     * [mirrorU] true for video/camera OES; false for VirtualDisplay (avoids RTL text).
      */
-    private fun buildCurvedPanel() {
+    private fun buildCurvedPanel(mirrorU: Boolean = true) {
         val segments = 64
         val centralAngle = Math.toRadians(90.0).toFloat()
         val radius = 2.0f
@@ -236,7 +315,7 @@ class FilamentScene(
             val a = -halfAngle + t * centralAngle
             val x = sin(a.toDouble()).toFloat() * radius
             val z = -cos(a.toDouble()).toFloat() * radius
-            val u = 1f - t
+            val u = if (mirrorU) 1f - t else t
             panelVerts.add(PanelVert(x, -halfH, z, u, 0f))
             panelVerts.add(PanelVert(x, halfH, z, u, 1f))
             minX = minOf(minX, x)
@@ -266,16 +345,18 @@ class FilamentScene(
     }
 
     /** Single front-facing quad for A/B debug (same UV convention as curved). */
-    private fun buildFlatPanel() {
+    private fun buildFlatPanel(mirrorU: Boolean = true) {
         val halfW = 1.6f
         val halfH = halfW * 9f / 16f
         val z = -2.0f
+        val uL = if (mirrorU) 1f else 0f
+        val uR = if (mirrorU) 0f else 1f
         val panelVerts =
             listOf(
-                PanelVert(-halfW, -halfH, z, 1f, 0f),
-                PanelVert(halfW, -halfH, z, 0f, 0f),
-                PanelVert(-halfW, halfH, z, 1f, 1f),
-                PanelVert(halfW, halfH, z, 0f, 1f),
+                PanelVert(-halfW, -halfH, z, uL, 0f),
+                PanelVert(halfW, -halfH, z, uR, 0f),
+                PanelVert(-halfW, halfH, z, uL, 1f),
+                PanelVert(halfW, halfH, z, uR, 1f),
             )
         // Two triangles sharing the diagonal: LB-RB-LT and LT-RB-RT.
         val indices = shortArrayOf(0, 1, 2, 2, 1, 3)
@@ -364,8 +445,8 @@ class FilamentScene(
             checkNotNull(
                 ubershaderProvider.createMaterialInstance(materialKey, intArrayOf(), "panel", ""),
             ) { "UbershaderProvider failed to create panel material" }
-        mat.setParameter("baseColorFactor", 0.10f, 0.26f, 0.86f, 1.0f)
-        mat.setParameter("emissiveFactor", 0.08f, 0.14f, 0.35f)
+        mat.setParameter("baseColorFactor", 0.15f, 0.55f, 1.0f, 1.0f)
+        mat.setParameter("emissiveFactor", 0.35f, 0.55f, 1.0f)
         placeholderMaterial = mat
         RenderableManager.Builder(1)
             .boundingBox(bounds)
@@ -387,19 +468,18 @@ class FilamentScene(
         if (destroyed) return
         destroyed = true
         detachVideoSurface()
-        teardownOesVideo(keepPlaceholder = false)
+        teardownExternalPanel(keepPlaceholder = false)
         videoMaterialInstance?.let { engine.destroyMaterialInstance(it) }
         videoMaterialInstance = null
         videoMaterial?.let { engine.destroyMaterial(it) }
         videoMaterial = null
-        uiHelper.detach()
+        releaseSwapChain()
         scene.removeEntity(panelEntity)
         placeholderMaterial?.let { engine.destroyMaterialInstance(it) }
         placeholderMaterial = null
         EntityManager.get().destroy(panelEntity)
         ubershaderProvider.destroyMaterials()
         ubershaderProvider.destroy()
-        swapChain?.let { engine.destroySwapChain(it) }
         engine.destroyRenderer(renderer)
         engine.destroyView(view)
         engine.destroyScene(scene)
@@ -408,31 +488,31 @@ class FilamentScene(
         engine.destroy()
     }
 
-    private inner class SurfaceCallback : UiHelper.RendererCallback {
-        override fun onNativeWindowChanged(surface: Surface) {
-            swapChain?.let { engine.destroySwapChain(it) }
-            swapChain = engine.createSwapChain(surface)
-            displayHelper.attach(renderer, presentationDisplay)
-        }
+    private fun bindSwapChain(surface: Surface) {
+        if (destroyed || !surface.isValid) return
+        swapChain?.let { engine.destroySwapChain(it) }
+        swapChain = engine.createSwapChain(surface)
+        displayHelper.attach(renderer, presentationDisplay)
+        Log.i(TAG, "SwapChain bound display=${presentationDisplay.displayId}")
+        Log.i("SpatialDex", "SwapChain bound display=${presentationDisplay.displayId}")
+        drainPendingActivations()
+    }
 
-        override fun onDetachedFromSurface() {
-            displayHelper.detach()
-            swapChain?.let {
-                engine.destroySwapChain(it)
-                engine.flushAndWait()
-                swapChain = null
-            }
-        }
-
-        override fun onResized(width: Int, height: Int) {
-            onSurfaceResize(width, height)
-            val fence = engine.createFence()
-            fence.wait(Fence.Mode.FLUSH, Fence.WAIT_FOR_EVER)
-            engine.destroyFence(fence)
+    private fun releaseSwapChain() {
+        displayHelper.detach()
+        swapChain?.let {
+            engine.destroySwapChain(it)
+            engine.flushAndWait()
+            swapChain = null
         }
     }
 
     companion object {
         private const val TAG = "FilamentScene"
+
+        init {
+            // Runs before any instance property initializers (Engine.create()).
+            FilamentInit.ensureLoaded()
+        }
     }
 }
