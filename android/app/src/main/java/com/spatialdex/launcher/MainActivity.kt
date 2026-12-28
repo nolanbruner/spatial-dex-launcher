@@ -1,6 +1,9 @@
 package com.spatialdex.launcher
 
 import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -9,9 +12,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.lifecycleScope
-import com.spatialdex.launcher.device.GlassesRepository
-import com.spatialdex.launcher.media.PanelVideoPlayer
 import com.spatialdex.launcher.spatial.FilamentInit
 import com.spatialdex.launcher.spatial.SpatialSession
 import com.spatialdex.launcher.ui.controller.ControllerScreen
@@ -20,11 +20,15 @@ import com.spatialdex.launcher.ui.theme.ControllerTheme
 
 class MainActivity : ComponentActivity() {
 
-    private val repository by lazy { GlassesRepository(applicationContext, lifecycleScope) }
-    private val panelVideoPlayer by lazy { PanelVideoPlayer(applicationContext) }
-    private val spatialSession by lazy {
-        SpatialSession(this, repository, lifecycleScope, panelVideoPlayer)
-    }
+    private val app: SpatialDexApplication
+        get() = application as SpatialDexApplication
+
+    private val repository
+        get() = app.repository
+    private val panelVideoPlayer
+        get() = app.panelVideoPlayer
+    private val spatialSession: SpatialSession
+        get() = app.sessionFor(this)
 
     private val viewModel: ControllerViewModel by viewModels {
         object : ViewModelProvider.Factory {
@@ -37,6 +41,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FilamentInit.ensureLoaded()
         super.onCreate(savedInstanceState)
+        spatialSession.attachActivity(this)
         spatialSession.start()
         setContent {
             ControllerTheme {
@@ -49,6 +54,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        spatialSession.attachActivity(this)
         spatialSession.onResume()
     }
 
@@ -57,10 +64,51 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) spatialSession.syncPointerCapture()
+    }
+
     override fun onDestroy() {
-        spatialSession.stop()
-        repository.stop()
-        panelVideoPlayer.release()
+        if (isFinishing) {
+            app.releaseForegroundSession()
+        }
         super.onDestroy()
     }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val captured = window.decorView.hasPointerCapture()
+        if ((captured || isMouseEvent(event)) &&
+            spatialSession.onExternalMouseEvent(event, captured = captured)
+        ) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (isMouseEvent(event) && spatialSession.onExternalMouseEvent(event)) {
+            return true
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isKeyboardEvent(event) && spatialSession.onExternalKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun isMouseEvent(event: MotionEvent): Boolean =
+        event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+            (
+                event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) &&
+                    event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+            )
+
+    private fun isKeyboardEvent(event: KeyEvent): Boolean =
+        event.isFromSource(InputDevice.SOURCE_KEYBOARD) ||
+            event.device?.supportsSource(InputDevice.SOURCE_KEYBOARD) == true
 }

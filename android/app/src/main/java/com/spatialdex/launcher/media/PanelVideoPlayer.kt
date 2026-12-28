@@ -19,9 +19,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class PanelVideoPlayer(context: Context) {
-    private val appContext = context.applicationContext
-    private val handlerThread = HandlerThread("PanelVideoPlayer").apply { start() }
-    private val worker = Handler(handlerThread.looper)
+    private val appContext = context.applicationContext ?: context
+    private var handlerThread = HandlerThread("PanelVideoPlayer").apply { start() }
+    private var worker = Handler(handlerThread.looper)
     private var player: ExoPlayer? = null
     private var attachedSurface: Surface? = null
     private var pendingPlay = false
@@ -67,8 +67,8 @@ class PanelVideoPlayer(context: Context) {
         }
 
     fun prepare(context: Context, source: PanelVideoSource) {
-        worker.post {
-            if (released) return@post
+        postToWorker {
+            if (released) return@postToWorker
             try {
                 ensurePlayer()
                 val item = MediaItem.fromUri(source.uri)
@@ -99,13 +99,13 @@ class PanelVideoPlayer(context: Context) {
     }
 
     fun play() {
-        worker.post {
-            if (released) return@post
+        postToWorker {
+            if (released) return@postToWorker
             ensurePlayer()
             if (attachedSurface == null) {
                 pendingPlay = true
                 _state.value = _state.value.copy(phase = MediaPlaybackPhase.Buffering)
-                return@post
+                return@postToWorker
             }
             pendingPlay = false
             player?.let { p ->
@@ -118,14 +118,14 @@ class PanelVideoPlayer(context: Context) {
     }
 
     fun pause() {
-        worker.post {
+        postToWorker {
             pendingPlay = false
             player?.pause()
         }
     }
 
     fun stop() {
-        worker.post {
+        postToWorker {
             pendingPlay = false
             player?.stop()
             player?.clearMediaItems()
@@ -134,7 +134,7 @@ class PanelVideoPlayer(context: Context) {
     }
 
     fun attachSurface(surface: Surface?) {
-        worker.post {
+        postToWorker {
             attachedSurface = surface
             player?.setVideoSurface(surface)
             if (surface != null && pendingPlay) {
@@ -146,6 +146,7 @@ class PanelVideoPlayer(context: Context) {
 
     /** Detaches the surface and waits, so the caller can release it without the decoder still writing. */
     fun detachSurfaceBlocking() {
+        ensureWorker()
         if (Looper.myLooper() == worker.looper) {
             attachedSurface = null
             player?.clearVideoSurface()
@@ -153,7 +154,7 @@ class PanelVideoPlayer(context: Context) {
         }
         val done = CountDownLatch(1)
         val posted =
-            worker.post {
+            postToWorker {
                 attachedSurface = null
                 player?.clearVideoSurface()
                 done.countDown()
@@ -164,14 +165,30 @@ class PanelVideoPlayer(context: Context) {
     }
 
     fun release() {
-        worker.post {
-            if (released) return@post
+        postToWorker {
+            if (released) return@postToWorker
             released = true
             player?.release()
             player = null
             attachedSurface = null
             handlerThread.quitSafely()
         }
+    }
+
+    @Synchronized
+    private fun ensureWorker() {
+        if (released) return
+        if (handlerThread.isAlive) return
+        handlerThread = HandlerThread("PanelVideoPlayer").apply { start() }
+        worker = Handler(handlerThread.looper)
+        player = null
+        Log.w(TAG, "PanelVideoPlayer worker restarted")
+    }
+
+    private fun postToWorker(block: () -> Unit): Boolean {
+        ensureWorker()
+        if (released) return false
+        return worker.post(block)
     }
 
     private fun ensurePlayer() {

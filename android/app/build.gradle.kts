@@ -32,7 +32,7 @@ android {
         minSdk = 33
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-m2"
+        versionName = "0.1.0-m3-prep"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -153,4 +153,5 @@ dependencies {
     implementation(libs.filament.utils.android)
     implementation(libs.gltfio.android)
     implementation(libs.androidx.media3.exoplayer)
+    implementation(project(":privilege"))
 }

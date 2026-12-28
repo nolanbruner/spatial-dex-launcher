@@ -33,6 +33,7 @@ void on_mock_pose(const float data[7], uint64_t ts) {
 #else
 
 static XRDeviceProviderHandle g_handle = nullptr;
+static std::mutex g_handle_mu;
 
 void on_imu_pose(float* data, uint64_t ts) {
     if (ts == 0) {
@@ -65,6 +66,19 @@ Java_com_spatialdex_launcher_device_viture_VitureGlassesBridge_nativeSdkLabel(JN
 #endif
 }
 
+static void destroy_handle_locked() {
+#if !(defined(USE_MOCK_IMU) && USE_MOCK_IMU)
+    if (!g_handle) return;
+    // CommandMonitor aborts with "Pure virtual function called!" if destroy races
+    // ahead of stop/shutdown. Always tear down in order, then destroy.
+    xr_device_provider_close_imu(g_handle, VITURE_IMU_MODE_POSE);
+    xr_device_provider_stop(g_handle);
+    xr_device_provider_shutdown(g_handle);
+    xr_device_provider_destroy(g_handle);
+    g_handle = nullptr;
+#endif
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_spatialdex_launcher_device_viture_VitureGlassesBridge_nativeCreate(JNIEnv*, jclass, jint pid, jint fd) {
 #if defined(USE_MOCK_IMU) && USE_MOCK_IMU
@@ -72,10 +86,8 @@ Java_com_spatialdex_launcher_device_viture_VitureGlassesBridge_nativeCreate(JNIE
     (void)fd;
     return JNI_TRUE;
 #else
-    if (g_handle) {
-        xr_device_provider_destroy(g_handle);
-        g_handle = nullptr;
-    }
+    std::lock_guard<std::mutex> lock(g_handle_mu);
+    destroy_handle_locked();
     g_handle = xr_device_provider_create(pid, fd);
     if (!g_handle) {
         LOGE("create failed pid=0x%04x fd=%d", pid, fd);
@@ -216,10 +228,8 @@ Java_com_spatialdex_launcher_device_viture_VitureGlassesBridge_nativeDestroy(JNI
 #if defined(USE_MOCK_IMU) && USE_MOCK_IMU
     spatialdex::mock_imu_stop();
 #else
-    if (g_handle) {
-        xr_device_provider_destroy(g_handle);
-        g_handle = nullptr;
-    }
+    std::lock_guard<std::mutex> lock(g_handle_mu);
+    destroy_handle_locked();
 #endif
 }
 

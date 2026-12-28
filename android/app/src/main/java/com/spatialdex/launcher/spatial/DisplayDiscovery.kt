@@ -25,6 +25,7 @@ object DisplayDiscovery {
         var score = 0
         if (d.name.contains("HDMI", ignoreCase = true)) score += 20
         if (d.name.contains("VITURE", ignoreCase = true)) score += 20
+        if (d.name.contains("spatial-dex", ignoreCase = true)) score -= 100
         return score
     }
 
@@ -41,6 +42,8 @@ object DisplayDiscovery {
     }
 
     private fun Display.isUsable(): Boolean {
+        // Never route the glasses Presentation onto our own VirtualDisplay.
+        if (name.contains("spatial-dex", ignoreCase = true)) return false
         if (state == Display.STATE_OFF) return false
         val mode = mode ?: return false
         return mode.physicalWidth > 0 && mode.physicalHeight > 0
