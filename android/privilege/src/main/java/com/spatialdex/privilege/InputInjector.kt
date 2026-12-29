@@ -21,6 +21,9 @@ import rikka.shizuku.SystemServiceHelper
  * Samsung/AOSP `input` uses **`-d DISPLAY_ID`** (not `--display`).
  * Display id must be set on [InputEvent] (scrcpy pattern) — [MotionEvent.setDisplayId]
  * is not a public method on all OEM builds.
+ *
+ * TODO: cleanup hidden-API inject. Latest session logs `getDisplayId` /
+ * `setDisplayId` as blocked, plus `ibinderForJavaObject is not a Binder object`.
  */
 class InputInjector(
     private val gateway: PrivilegeGateway,
@@ -147,6 +150,10 @@ class InputInjector(
      * Move the OS mouse pointer on [displayId] without clicking. Used to keep the
      * phone pointer off the display edges so Bluetooth motion is not clamped to
      * the handset size.
+     *
+     * TODO: fix mouse tracking from escaping onto the phone app (top and bottom
+     * of phone still show cursor). Warp is a fallback; the OS pointer still
+     * becomes visible on the handset at the phone edges.
      */
     fun warpMouse(
         displayId: Int,
@@ -156,35 +163,9 @@ class InputInjector(
         if (displayId < 0) return false
         if (!gateway.isElevated()) return false
         if (injectMouseHover(displayId, x, y)) return true
-        val xi = x.toInt().coerceAtLeast(0)
-        val yi = y.toInt().coerceAtLeast(0)
-        val mouseSource =
-            gateway.execShell(
-                arrayOf(
-                    "input",
-                    "mouse",
-                    "-d",
-                    displayId.toString(),
-                    "motionevent",
-                    "MOVE",
-                    xi.toString(),
-                    yi.toString(),
-                ),
-            )
-        if (mouseSource.isSuccess) return true
-        val fallback =
-            gateway.execShell(
-                arrayOf(
-                    "input",
-                    "-d",
-                    displayId.toString(),
-                    "motionevent",
-                    "MOVE",
-                    xi.toString(),
-                    yi.toString(),
-                ),
-            )
-        return fallback.isSuccess
+        // Shell MOVE on the phone creates a Virtual pointer and cancels the
+        // Bluetooth click that is in flight. Hover inject is the only safe warp.
+        return false
     }
 
     /** Explicit click — shell `input -d <id> tap x y` (correct Samsung syntax). */
@@ -747,7 +728,9 @@ class InputInjector(
         if (withDisplay != null) {
             // SDK 35+ stubs removed InputEvent.get/setDisplayId from the public surface;
             // the obtain(..., displayId, flags, idBits) path is the supported bake-in.
-            applyDisplayId(withDisplay, displayId) // best-effort; ignore result
+            // getDisplayId is blocked on this Samsung build, so a baked-in
+            // obtain(..., displayId) is trusted even when readback is -1.
+            applyDisplayId(withDisplay, displayId)
             return withDisplay
         }
         val legacy =

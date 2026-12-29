@@ -18,7 +18,13 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.spatialdex.launcher.ui.theme.ControllerTheme
 import com.spatialdex.privilege.LaunchableApp
 
-/** Glasses Presentation host for the shared desktop launcher and hover toolbar. */
+/**
+ * Glasses Presentation host for the shared desktop launcher and hover toolbar.
+ *
+ * TODO: improve desktop UI/UX. Once the toolbar is shown it still consumes the
+ * bottom band down to TOOLBAR_HIDE_Y, and launcher scrolling is a synthesized
+ * swipe rather than native list scrolling.
+ */
 class DesktopHomeOverlay(
     private val activity: Activity,
 ) {

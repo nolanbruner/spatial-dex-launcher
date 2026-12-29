@@ -94,6 +94,8 @@ class SpatialSession(
     private var lastMouseAbsY = Float.NaN
     private var lastPhonePointerWarpAt = 0L
     private var loggedPhonePointerClamp = false
+    private var loggedPhonePointerParkFailed = false
+    private var phonePointerChromeHidden = false
     private var lastBackAt = 0L
     private var lastHandledMouseTime = -1L
     private var lastHandledMouseAction = -1
@@ -202,6 +204,9 @@ class SpatialSession(
     fun onExternalMouseEvent(event: MotionEvent, captured: Boolean = false): Boolean {
         if (!shouldRoutePointerToGlasses()) return false
         if (!hasDesktopSession()) return false
+        // Our phone-pointer park injects a Virtual mouse. Do not treat that as
+        // Bluetooth input — it was cancelling real clicks on the panel.
+        if (isInjectedPhonePointer(event)) return true
         hidePhoneSystemPointer()
         if (event.eventTime == lastHandledMouseTime &&
             event.actionMasked == lastHandledMouseAction &&
@@ -375,9 +380,12 @@ class SpatialSession(
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
-                mouseButtonDown = false
-                mouseDragged = false
-                injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_CANCEL)
+                // A cancelled press is usually our phone-pointer warp, not the
+                // user aborting the click. Finish the click instead of sending
+                // CANCEL onto the VirtualDisplay.
+                if (mouseButtonDown) {
+                    endMousePress()
+                }
                 return true
             }
             else -> return false
@@ -403,6 +411,10 @@ class SpatialSession(
         return true
     }
 
+    // TODO: fix back button to undo changes, back navigate. Phone KEYCODE_BACK
+    // currently falls through to Activity.onBackPressed and can leave the app.
+    // While the launcher is showing, Back is ignored instead of hiding the
+    // launcher or returning to the focused panel.
     fun sendBack() {
         if (_desktopHomeVisible.value) {
             Log.i(TAG, "sendBack ignored — launcher is showing")
@@ -430,6 +442,7 @@ class SpatialSession(
             } catch (_: Throwable) {
             }
             val hide = shouldRoutePointerToGlasses() && hasDesktopSession() && activityResumed
+            applyPhonePointerChrome(hide)
             HiddenPointerIcon.applyToTree(decor, hide)
             HiddenPointerIcon.applyToTree(presentation?.window?.decorView, hide)
             if (!hide) {
@@ -440,38 +453,86 @@ class SpatialSession(
     }
 
     private fun hidePhoneSystemPointer() {
+        if (phonePointerChromeHidden) return
+        applyPhonePointerChrome(true)
         val decor = activity.window?.decorView ?: return
         HiddenPointerIcon.applyToTree(decor, true)
         HiddenPointerIcon.applyToTree(presentation?.window?.decorView, true)
     }
 
+    private fun isInjectedPhonePointer(event: MotionEvent): Boolean {
+        val name = event.device?.name.orEmpty()
+        return name.equals("Virtual", ignoreCase = true) ||
+            event.deviceId == -1 ||
+            event.device?.isVirtual == true
+    }
+
+    /**
+     * Keep the phone window fullscreen and pointer-null while glasses own the
+     * mouse. The OS pointer is bound to display 0; if it reaches the status or
+     * nav bar, SystemUI draws the cursor on the handset.
+     */
+    private fun applyPhonePointerChrome(hide: Boolean) {
+        val window = activity.window ?: return
+        if (hide) {
+            if (!phonePointerChromeHidden) {
+                window.applyImmersivePresentation()
+                phonePointerChromeHidden = true
+            }
+        } else if (phonePointerChromeHidden) {
+            window.restorePhoneSystemBars()
+            phonePointerChromeHidden = false
+        }
+    }
+
     /**
      * Android binds the Bluetooth pointer to the phone (1080×2340). When that
-     * hidden pointer hits the top/bottom/sides, further travel is clamped and
-     * the glasses cursor stops. Warp it back to the phone center.
+     * pointer leaves the central band, warp it back so it never sits on the
+     * top or bottom edge of the handset. Never warp during a click — that
+     * cancels the Bluetooth button gesture.
      */
     private fun recenterPhonePointerIfClamped(x: Float, y: Float) {
-        val decor = activity.window?.decorView ?: return
-        val w = decor.width
-        val h = decor.height
+        if (mouseButtonDown) return
+        val (w, h) = phoneDisplaySize()
         if (w <= 0 || h <= 0) return
-        val margin = 48f
-        val clamped = x <= margin || y <= margin || x >= w - margin || y >= h - margin
-        if (!clamped) return
+        val marginX = w * 0.18f
+        val marginY = h * 0.18f
+        val outsideSafeBand =
+            x <= marginX || y <= marginY || x >= w - marginX || y >= h - marginY
+        if (!outsideSafeBand) return
         if (!loggedPhonePointerClamp) {
             loggedPhonePointerClamp = true
-            Log.i(TAG, "phone pointer clamped at $x,$y phone=${w}x$h — warping to center")
+            Log.i(TAG, "phone pointer left safe band at $x,$y phone=${w}x$h — warping to center")
         }
-        val now = SystemClock.uptimeMillis()
-        if (now - lastPhonePointerWarpAt < 40L) return
-        lastPhonePointerWarpAt = now
         lastMouseAbsX = Float.NaN
         lastMouseAbsY = Float.NaN
+        parkPhonePointer()
+    }
+
+    private fun parkPhonePointer() {
+        val (w, h) = phoneDisplaySize()
+        if (w <= 0 || h <= 0) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPhonePointerWarpAt < 24L) return
+        lastPhonePointerWarpAt = now
         val cx = w / 2f
         val cy = h / 2f
         scope.launch(Dispatchers.IO) {
-            inputInjector.warpMouse(Display.DEFAULT_DISPLAY, cx, cy)
+            val warped = inputInjector.warpMouse(Display.DEFAULT_DISPLAY, cx, cy)
+            if (!warped && !loggedPhonePointerParkFailed) {
+                loggedPhonePointerParkFailed = true
+                Log.w(TAG, "phone pointer park failed — grant Shizuku to keep cursor off the handset")
+            }
         }
+    }
+
+    private fun phoneDisplaySize(): Pair<Int, Int> {
+        val metrics = activity.resources.displayMetrics
+        val w = metrics.widthPixels
+        val h = metrics.heightPixels
+        if (w > 0 && h > 0) return w to h
+        val decor = activity.window?.decorView
+        return (decor?.width ?: 0) to (decor?.height ?: 0)
     }
 
     fun attachActivity(host: Activity) {

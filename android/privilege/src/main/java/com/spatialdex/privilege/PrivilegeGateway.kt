@@ -58,6 +58,9 @@ class PrivilegeGateway {
         }
     }
 
+    // TODO: cleanup privilege recovery. After HDMI unplug the latest session
+    // logged ShizukuRemoteProcess dead and dropped to Unprivileged, which
+    // blocks the next elevated launch until Shizuku is restarted.
     fun refresh() {
         val next =
             try {

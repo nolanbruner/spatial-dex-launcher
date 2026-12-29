@@ -58,6 +58,8 @@ import com.spatialdex.privilege.DesktopLimits
 import com.spatialdex.privilege.PrivilegeTier
 import kotlin.math.roundToInt
 
+// TODO: improve desktop UI/UX. The phone controller still mixes the app grid
+// with 3D toggles, inject status, and privilege/debug controls.
 @Composable
 fun ControllerScreen(viewModel: ControllerViewModel) {
     val context = LocalContext.current

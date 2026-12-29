@@ -923,6 +923,10 @@ class FilamentScene(
         }
     }
 
+    // TODO: cleanup Filament teardown on HDMI unplug. Latest logs panic with
+    // "destroying material base_unlit_opaque but 1 instances still alive"
+    // because placeholder/cursor renderables still hold Ubershader instances
+    // when destroyMaterials() runs.
     fun destroy() {
         if (destroyed) return
         destroyed = true

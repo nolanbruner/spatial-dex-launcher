@@ -160,3 +160,13 @@ The user can pin a window so it stays in the workspace while other windows open 
 - Android XR / Jetpack XR SDK dependency
 - Gaze-only navigation
 - Replacing Samsung DeX
+
+## Remaining work
+
+- TODO: fix mouse tracking from escaping onto the phone app (top and bottom of phone still show cursor).
+- TODO: improve desktop UI/UX.
+- TODO: fix back button to undo changes, back navigate.
+- TODO: cleanup Filament teardown on HDMI unplug (`base_unlit_opaque` instance still alive).
+- TODO: cleanup hidden-API VirtualDisplay inject (`setDisplayId` blocked on this Samsung build).
+- TODO: cleanup Shizuku recovery after the privileged process dies.
+- TODO: align this spec with the current launcher (search was removed; FR-003 / SC-002 still mention search).

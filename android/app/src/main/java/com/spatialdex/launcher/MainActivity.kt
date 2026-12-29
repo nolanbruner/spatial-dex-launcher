@@ -93,19 +93,17 @@ class MainActivity : ComponentActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val captured = window.decorView.hasPointerCapture()
         if ((captured || isMouseEvent(event)) &&
-            spatialSession.shouldRoutePointerToGlasses() &&
-            spatialSession.onExternalMouseEvent(event, captured = captured)
+            spatialSession.shouldRoutePointerToGlasses()
         ) {
+            spatialSession.onExternalMouseEvent(event, captured = captured)
             return true
         }
         return super.dispatchGenericMotionEvent(event)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (isMouseEvent(event) &&
-            spatialSession.shouldRoutePointerToGlasses() &&
+        if (isMouseEvent(event) && spatialSession.shouldRoutePointerToGlasses()) {
             spatialSession.onExternalMouseEvent(event)
-        ) {
             return true
         }
         return super.dispatchTouchEvent(event)
@@ -121,13 +119,23 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun isMouseEvent(event: MotionEvent): Boolean =
-        event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+    // TODO: fix back button to undo changes, back navigate. System Back is not
+    // handled here, so a phone Back press backgrounds MainActivity even while
+    // the glasses desktop session is running.
+
+    private fun isMouseEvent(event: MotionEvent): Boolean {
+        if (event.device?.isVirtual == true ||
+            event.device?.name.equals("Virtual", ignoreCase = true)
+        ) {
+            return spatialSession.shouldRoutePointerToGlasses()
+        }
+        return event.isFromSource(InputDevice.SOURCE_MOUSE) ||
             event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
             (
                 event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) &&
                     event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
             )
+    }
 
     private fun isKeyboardEvent(event: KeyEvent): Boolean =
         event.isFromSource(InputDevice.SOURCE_KEYBOARD) ||

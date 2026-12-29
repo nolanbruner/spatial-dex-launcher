@@ -56,6 +56,9 @@ import androidx.compose.ui.unit.dp
 import com.spatialdex.launcher.ui.theme.XrTokens
 import com.spatialdex.privilege.LaunchableApp
 
+// TODO: improve desktop UI/UX. Home and Apps still do the same thing, the phone
+// controller still shows debug chrome, and the launcher/toolbar layout is a
+// first-pass grid rather than a finished desktop.
 @Composable
 fun DesktopHomeScreen(
     apps: List<LaunchableApp>,

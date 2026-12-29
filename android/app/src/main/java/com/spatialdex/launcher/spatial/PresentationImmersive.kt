@@ -38,3 +38,16 @@ internal fun Window.applyImmersivePresentation() {
                 View.SYSTEM_UI_FLAG_FULLSCREEN
         )
 }
+
+/** Restore phone status/nav chrome after the glasses session releases the pointer. */
+internal fun Window.restorePhoneSystemBars() {
+    clearFlags(
+        WindowManager.LayoutParams.FLAG_FULLSCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+    )
+    WindowCompat.setDecorFitsSystemWindows(this, true)
+    val controller = WindowInsetsControllerCompat(this, decorView)
+    controller.show(WindowInsetsCompat.Type.systemBars())
+    @Suppress("DEPRECATION")
+    decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+}
