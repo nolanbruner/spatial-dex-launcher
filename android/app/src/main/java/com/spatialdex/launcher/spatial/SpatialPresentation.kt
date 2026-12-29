@@ -1,7 +1,7 @@
 package com.spatialdex.launcher.spatial
 
+import android.app.Activity
 import android.app.Presentation
-import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Bundle
@@ -20,19 +20,23 @@ import com.spatialdex.launcher.domain.PanelContentMode
 import com.spatialdex.launcher.domain.PanelGeometryMode
 import com.spatialdex.launcher.domain.ViewReferenceFrame
 import com.spatialdex.launcher.media.PanelVideoPlayer
+import com.spatialdex.launcher.ui.desktop.DesktopHomeOverlay
+import com.spatialdex.privilege.LaunchableApp
 
 class SpatialPresentation(
-    context: Context,
+    private val activity: Activity,
     private val presentationDisplay: Display,
     private val poseProvider: () -> HeadPoseSnapshot,
     private val viewReference: () -> ViewReferenceFrame,
     private val panelVideoPlayer: PanelVideoPlayer,
     private val panelGeometryMode: PanelGeometryMode,
     private val onPanelModeChanged: (PanelContentMode) -> Unit,
-) : Presentation(context, presentationDisplay), SurfaceHolder.Callback, GlassesPresentation {
+) : Presentation(activity, presentationDisplay), SurfaceHolder.Callback, GlassesPresentation {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var cursorView: CursorOverlayView
+    private lateinit var desktopHome: DesktopHomeOverlay
+    private var desktopHomeVisible = true
     private var filamentScene: FilamentScene? = null
     private var pendingAppAttach: ((android.view.Surface) -> Unit)? = null
     private var pendingAppDetach: (() -> Unit)? = null
@@ -61,6 +65,7 @@ class SpatialPresentation(
         surfaceView.setZOrderMediaOverlay(false)
         surfaceView.holder.setFormat(PixelFormat.RGBA_8888)
         cursorView = CursorOverlayView(context)
+        desktopHome = DesktopHomeOverlay(activity)
         val root =
             FrameLayout(context).apply {
                 setBackgroundColor(Color.BLACK)
@@ -71,15 +76,17 @@ class SpatialPresentation(
                         FrameLayout.LayoutParams.MATCH_PARENT,
                     ),
                 )
-                addView(
-                    cursorView,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                    ),
-                )
             }
+        desktopHome.attach(root)
+        root.addView(
+            cursorView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
         setContentView(root)
+        desktopHome.attachToWindow(window?.decorView)
         surfaceView.holder.addCallback(this)
         Log.i(TAG, "Presentation on display id=${presentationDisplay.displayId} name=${presentationDisplay.name}")
     }
@@ -162,6 +169,7 @@ class SpatialPresentation(
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         val mouse =
             event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                event.isFromSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE) ||
                 (
                     event.pointerCount > 0 &&
                         event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
@@ -181,13 +189,85 @@ class SpatialPresentation(
         show: Boolean,
         pressed: Boolean,
     ) {
-        // 3D: cursor lives on the Filament panel (head-tracks). Screen overlay drifts.
+        // Home and hover toolbar use the screen overlay so clicks land on Compose.
+        // App interaction keeps the Filament panel-UV cursor so the pointer stays
+        // glued to the desktop while the head moves.
+        val overlayPointer =
+            desktopHomeVisible || (::desktopHome.isInitialized && desktopHome.toolbarVisible)
+        if (overlayPointer) {
+            filamentScene?.setDesktopCursor(normalizedX, normalizedY, show = false, pressed)
+            if (::cursorView.isInitialized) {
+                cursorView.visibility = View.VISIBLE
+                cursorView.setCursor(normalizedX, normalizedY, show, pressed)
+            }
+            return
+        }
         filamentScene?.setDesktopCursor(normalizedX, normalizedY, show, pressed)
         if (::cursorView.isInitialized) {
             cursorView.visibility = View.GONE
             cursorView.setCursor(normalizedX, normalizedY, show = false, pressed)
         }
     }
+
+    override fun bindDesktopHome(
+        apps: List<LaunchableApp>,
+        visible: Boolean,
+        onLaunchApp: (LaunchableApp) -> Unit,
+        onHome: () -> Unit,
+        onApps: () -> Unit,
+        onRecenter: () -> Unit,
+        onBack: () -> Unit,
+        onSwitchView: () -> Unit,
+        onCloseLauncher: () -> Unit,
+        viewLabel: String,
+        canCloseLauncher: Boolean,
+        emptyBackdrop: Boolean,
+        statusLine: String?,
+    ) {
+        if (!::desktopHome.isInitialized) return
+        desktopHome.apps = apps
+        desktopHome.visible = true
+        desktopHome.launcherVisible = visible
+        desktopHome.emptyBackdrop = emptyBackdrop
+        desktopHomeVisible = visible
+        desktopHome.statusLine = statusLine
+        desktopHome.onLaunchApp = onLaunchApp
+        desktopHome.onHome = onHome
+        desktopHome.onApps = onApps
+        desktopHome.onRecenter = onRecenter
+        desktopHome.onBack = onBack
+        desktopHome.onSwitchView = onSwitchView
+        desktopHome.onCloseLauncher = onCloseLauncher
+        desktopHome.viewLabel = viewLabel
+        desktopHome.canCloseLauncher = canCloseLauncher
+        desktopHome.applyVisibility()
+        Log.i(TAG, "bindDesktopHome apps=${apps.size} visible=$visible")
+    }
+
+    override fun hoverDesktopHome(normalizedX: Float, normalizedY: Float) {
+        if (::desktopHome.isInitialized) desktopHome.setHover(normalizedX, normalizedY)
+    }
+
+    override fun desktopToolbarVisible(): Boolean =
+        ::desktopHome.isInitialized && desktopHome.toolbarVisible
+
+    override fun clickDesktopHome(normalizedX: Float, normalizedY: Float) {
+        if (::desktopHome.isInitialized) desktopHome.clickAt(normalizedX, normalizedY)
+    }
+
+    override fun scrollDesktopHome(
+        normalizedX: Float,
+        normalizedY: Float,
+        vScroll: Float,
+        hScroll: Float,
+    ) {
+        if (::desktopHome.isInitialized) {
+            desktopHome.scrollAt(normalizedX, normalizedY, vScroll, hScroll)
+        }
+    }
+
+    override fun desktopOverlayConsumesClick(normalizedX: Float, normalizedY: Float): Boolean =
+        ::desktopHome.isInitialized && desktopHome.consumesClick(normalizedX, normalizedY)
 
     private fun ensureFilamentScene(holder: SurfaceHolder) {
         if (!isShowing) return
@@ -239,7 +319,7 @@ class SpatialPresentation(
 
     override fun wasVideoPanelActive(): Boolean {
         val mode = filamentScene?.panelContentMode()
-        return mode == PanelContentMode.VideoOes || mode == PanelContentMode.AppSurface
+        return mode == PanelContentMode.VideoOes
     }
 
     private fun destroyFilamentScene() {

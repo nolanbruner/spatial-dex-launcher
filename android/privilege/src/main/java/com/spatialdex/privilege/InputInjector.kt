@@ -143,6 +143,50 @@ class InputInjector(
 
     @Volatile private var loggedHoverOk = false
 
+    /**
+     * Move the OS mouse pointer on [displayId] without clicking. Used to keep the
+     * phone pointer off the display edges so Bluetooth motion is not clamped to
+     * the handset size.
+     */
+    fun warpMouse(
+        displayId: Int,
+        x: Float,
+        y: Float,
+    ): Boolean {
+        if (displayId < 0) return false
+        if (!gateway.isElevated()) return false
+        if (injectMouseHover(displayId, x, y)) return true
+        val xi = x.toInt().coerceAtLeast(0)
+        val yi = y.toInt().coerceAtLeast(0)
+        val mouseSource =
+            gateway.execShell(
+                arrayOf(
+                    "input",
+                    "mouse",
+                    "-d",
+                    displayId.toString(),
+                    "motionevent",
+                    "MOVE",
+                    xi.toString(),
+                    yi.toString(),
+                ),
+            )
+        if (mouseSource.isSuccess) return true
+        val fallback =
+            gateway.execShell(
+                arrayOf(
+                    "input",
+                    "-d",
+                    displayId.toString(),
+                    "motionevent",
+                    "MOVE",
+                    xi.toString(),
+                    yi.toString(),
+                ),
+            )
+        return fallback.isSuccess
+    }
+
     /** Explicit click — shell `input -d <id> tap x y` (correct Samsung syntax). */
     fun tap(
         displayId: Int,

@@ -19,14 +19,24 @@ object HeadPoseCamera {
     private const val EYE_DIST = 0.05
     private const val PANEL_Z = -2.6
 
-    fun applyWorldLock(
-        camera: Camera,
+    data class ViewPose(
+        val ex: Double,
+        val ey: Double,
+        val ez: Double,
+        val fx: Double,
+        val fy: Double,
+        val fz: Double,
+        val ux: Double,
+        val uy: Double,
+        val uz: Double,
+    )
+
+    fun viewPose(
         raw: HeadPoseSnapshot,
         viewReference: ViewReferenceFrame,
-    ) {
+    ): ViewPose {
         if (raw.source == PoseSource.Stale) {
-            camera.lookAt(0.0, 0.0, 0.0, 0.0, 0.0, PANEL_Z, 0.0, 1.0, 0.0)
-            return
+            return ViewPose(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0)
         }
         val pose = viewReference.apply(raw)
         // Pitch: +SDK nose-up → +local pitch (look up). Roll kept as reported.
@@ -99,7 +109,26 @@ object HeadPoseCamera {
         val ex = -fx * EYE_DIST
         val ey = -fy * EYE_DIST
         val ez = -fz * EYE_DIST
-        camera.lookAt(ex, ey, ez, ex + fx, ey + fy, ez + fz, ux, uy, uz)
+        return ViewPose(ex, ey, ez, fx, fy, fz, ux, uy, uz)
+    }
+
+    fun applyWorldLock(
+        camera: Camera,
+        raw: HeadPoseSnapshot,
+        viewReference: ViewReferenceFrame,
+    ) {
+        val pose = viewPose(raw, viewReference)
+        camera.lookAt(
+            pose.ex,
+            pose.ey,
+            pose.ez,
+            pose.ex + pose.fx,
+            pose.ey + pose.fy,
+            pose.ez + pose.fz,
+            pose.ux,
+            pose.uy,
+            pose.uz,
+        )
     }
 
     private fun normalize(x: Double, y: Double, z: Double): DoubleArray {

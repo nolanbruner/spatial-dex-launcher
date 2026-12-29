@@ -16,7 +16,9 @@ material {
 fragment {
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
-        vec4 sampled = texture(materialParams_videoTexture, getUV0());
-        material.baseColor = vec4(sampled.rgb, 1.0);
+        // Android OES / SurfaceTexture samples are sRGB. Filament expects linear
+        // baseColor and re-encodes to sRGB in post-processing.
+        vec3 srgb = texture(materialParams_videoTexture, getUV0()).rgb;
+        material.baseColor = vec4(inverseTonemapSRGB(srgb), 1.0);
     }
 }

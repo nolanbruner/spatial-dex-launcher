@@ -12,13 +12,15 @@ object AppCatalog {
         val resolves =
             pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
                 .sortedBy { it.loadLabel(pm).toString().lowercase() }
-        return resolves.map {
-            LaunchableApp(
-                packageName = it.activityInfo.packageName,
-                activityName = it.activityInfo.name,
-                label = it.loadLabel(pm).toString(),
-                icon = it.loadIcon(pm),
-            )
-        }
+        return resolves
+            .filter { it.activityInfo.packageName != context.packageName }
+            .map {
+                LaunchableApp(
+                    packageName = it.activityInfo.packageName,
+                    activityName = it.activityInfo.name,
+                    label = it.loadLabel(pm).toString(),
+                    icon = it.loadIcon(pm),
+                )
+            }
     }
 }

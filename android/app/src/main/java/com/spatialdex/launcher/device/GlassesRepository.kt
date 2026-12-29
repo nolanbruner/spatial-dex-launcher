@@ -3,6 +3,7 @@ package com.spatialdex.launcher.device
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.util.Log
 import com.spatialdex.launcher.BuildConfig
 import com.spatialdex.launcher.domain.BrightnessLevel
 import com.spatialdex.launcher.domain.ConnectionPhase
@@ -35,6 +36,9 @@ class GlassesRepository(
     private var usbStarted = false
     private var teardownJob: Job? = null
     private var detachDebounceJob: Job? = null
+    private val imuLock = Any()
+    private var imuGeneration = 0
+    private var lastLoggedPoseSource: PoseSource? = null
 
     private val _connection = MutableStateFlow(GlassesConnection())
     val connection: StateFlow<GlassesConnection> = _connection.asStateFlow()
@@ -79,22 +83,38 @@ class GlassesRepository(
         }
     }
 
-    /** Activity pause: release IMU stream while keeping the SDK handle open. */
+    /**
+     * Activity pause: keep the IMU stream while the glasses SDK is alive.
+     * USB attach recreates can pause this Activity before the Presentation is
+     * showing; closing IMU here races a later resume and kills head tracking.
+     */
     fun pauseImuForActivity() {
+        if (_connection.value.sdkHandleAlive || _connection.value.usbAttached) {
+            Log.i(TAG, "pauseImu skipped — glasses session still attached")
+            return
+        }
         poseJob?.cancel()
         poseJob = null
         lastPoseFingerprint = ""
         lastPoseFreshNanos = 0L
-        if (!_connection.value.sdkHandleAlive) return
-        scope.launch(Dispatchers.IO) { VitureGlassesBridge.closeImuPoseStream() }
+        val gen = synchronized(imuLock) { ++imuGeneration }
+        scope.launch(Dispatchers.IO) {
+            synchronized(imuLock) {
+                if (gen != imuGeneration) return@launch
+                VitureGlassesBridge.closeImuPoseStream()
+            }
+        }
     }
 
     /** Activity resume: reopen IMU and polling when session is ready. */
     fun resumeImuForActivity() {
-        if (!_connection.value.isReady) return
-        if (poseJob?.isActive == true) return
+        if (!_connection.value.isReady && !_connection.value.sdkHandleAlive) return
+        val gen = synchronized(imuLock) { ++imuGeneration }
         scope.launch(Dispatchers.IO) {
-            if (!useMock) VitureGlassesBridge.openImuPoseStream()
+            synchronized(imuLock) {
+                if (gen != imuGeneration) return@launch
+                if (!useMock) VitureGlassesBridge.openImuPoseStream()
+            }
             startPosePolling()
         }
     }
@@ -237,7 +257,7 @@ class GlassesRepository(
             while (isActive) {
                 val raw = VitureGlassesBridge.readPose(useMock)
                 if (raw.source == PoseSource.Stale) {
-                    _pose.value = raw
+                    publishPose(raw)
                     delay(8)
                     continue
                 }
@@ -255,15 +275,29 @@ class GlassesRepository(
                     } else {
                         raw
                     }
-                _pose.value = snapshot
+                publishPose(snapshot)
                 delay(8)
             }
+        }
+    }
+
+    private fun publishPose(snapshot: HeadPoseSnapshot) {
+        _pose.value = snapshot
+        if (snapshot.source != lastLoggedPoseSource) {
+            lastLoggedPoseSource = snapshot.source
+            Log.i(
+                TAG,
+                "pose source=${snapshot.source} r=${snapshot.rollDeg} " +
+                    "p=${snapshot.pitchDeg} y=${snapshot.yawDeg}",
+            )
         }
     }
 
     private fun teardownSdk() {
         poseJob?.cancel()
         poseJob = null
+        synchronized(imuLock) { ++imuGeneration }
+        lastLoggedPoseSource = null
         updateConnection {
             it.copy(sdkHandleAlive = false, permissionGranted = false, connectionPhase = ConnectionPhase.Disconnected)
         }
@@ -282,5 +316,9 @@ class GlassesRepository(
 
     private inline fun updateConnection(transform: (GlassesConnection) -> GlassesConnection) {
         _connection.value = transform(_connection.value)
+    }
+
+    companion object {
+        private const val TAG = "GlassesRepository"
     }
 }

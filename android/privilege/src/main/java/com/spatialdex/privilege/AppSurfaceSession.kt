@@ -37,6 +37,13 @@ class AppSurfaceSession(
         val existing = virtualDisplay
         if (existing != null && _state.value.displayId >= 0) {
             if (boundSurface !== surface) {
+                // Bounce the producer so Chrome/VirtualDisplay redraws onto the new
+                // 2D SurfaceView or Filament OES Surface after a mode switch.
+                try {
+                    existing.surface = null
+                } catch (t: Throwable) {
+                    Log.w(TAG, "VirtualDisplay unbind before retarget failed", t)
+                }
                 existing.surface = surface
                 boundSurface = surface
                 Log.i(TAG, "VirtualDisplay retarget id=${_state.value.displayId}")
@@ -172,7 +179,7 @@ class AppSurfaceSession(
         const val DEFAULT_WIDTH = 1920
         const val DEFAULT_HEIGHT = 1080
         const val DEFAULT_DPI = 240
-        const val MAX_CONCURRENT = 2
+        const val MAX_CONCURRENT = DesktopLimits.MAX_LIVE_PANELS
     }
 }
 

@@ -1,5 +1,6 @@
 package com.spatialdex.launcher
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FilamentInit.ensureLoaded()
         super.onCreate(savedInstanceState)
+        actionBar?.hide()
         spatialSession.attachActivity(this)
         spatialSession.start()
         setContent {
@@ -49,6 +51,18 @@ class MainActivity : ComponentActivity() {
                     ControllerScreen(viewModel)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        spatialSession.attachActivity(this)
+        spatialSession.start()
+        // USB attach can arrive while this task is already resumed; keep IMU
+        // and the glasses Presentation bound to this instance.
+        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            spatialSession.onResume()
         }
     }
 
@@ -79,6 +93,7 @@ class MainActivity : ComponentActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val captured = window.decorView.hasPointerCapture()
         if ((captured || isMouseEvent(event)) &&
+            spatialSession.shouldRoutePointerToGlasses() &&
             spatialSession.onExternalMouseEvent(event, captured = captured)
         ) {
             return true
@@ -87,14 +102,20 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (isMouseEvent(event) && spatialSession.onExternalMouseEvent(event)) {
+        if (isMouseEvent(event) &&
+            spatialSession.shouldRoutePointerToGlasses() &&
+            spatialSession.onExternalMouseEvent(event)
+        ) {
             return true
         }
         return super.dispatchTouchEvent(event)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (isKeyboardEvent(event) && spatialSession.onExternalKeyEvent(event)) {
+        if (isKeyboardEvent(event) &&
+            spatialSession.shouldRoutePointerToGlasses() &&
+            spatialSession.onExternalKeyEvent(event)
+        ) {
             return true
         }
         return super.dispatchKeyEvent(event)

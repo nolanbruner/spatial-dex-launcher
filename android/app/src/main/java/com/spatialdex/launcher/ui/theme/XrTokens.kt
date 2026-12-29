@@ -22,8 +22,14 @@ object XrTokens {
     /** Minimum body text for passthrough legibility */
     val BodyMin: TextUnit = 14.sp
 
-    /** Spatial panel corner radius (orbiter / floating panel) */
-    val PanelCorner: Dp = 28.dp
+    /** Spatial panel corner radius — Material XR default is 32dp */
+    val PanelCorner: Dp = 32.dp
+
+    /** Gap between a spatial panel and its toolbar orbiter */
+    val OrbiterOffset: Dp = 20.dp
+
+    /** App icon on the desktop grid */
+    val AppIcon: Dp = 56.dp
 
     /** Preferred touch/dwell pad height — tall enough that chrome below doesn’t crowd it */
     val TrackpadHeight: Dp = 280.dp

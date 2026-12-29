@@ -1,6 +1,7 @@
 package com.spatialdex.launcher.ui.controller
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.spatialdex.launcher.device.GlassesRepository
@@ -12,9 +13,7 @@ import com.spatialdex.launcher.spatial.SpatialSession
 import com.spatialdex.privilege.AppCatalog
 import com.spatialdex.privilege.LaunchableApp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -41,8 +40,8 @@ class ControllerViewModel(
     val desktopLaunchHint = spatialSession.desktopLaunchHint
     val lastInject = spatialSession.inputInjector.lastPointer
 
-    private val _launcherApps = MutableStateFlow<List<LaunchableApp>>(emptyList())
-    val launcherApps: StateFlow<List<LaunchableApp>> = _launcherApps.asStateFlow()
+    val launcherApps: StateFlow<List<LaunchableApp>> = spatialSession.launcherApps
+    val desktopHomeVisible: StateFlow<Boolean> = spatialSession.desktopHomeVisible
 
     init {
         viewModelScope.launch {
@@ -87,6 +86,10 @@ class ControllerViewModel(
         if (panelVideoPlayer.state.value.phase == MediaPlaybackPhase.Idle) {
             prepareDefaultMedia(context)
         }
+        spatialSession.privilegeGateway.refresh()
+        if (!spatialSession.privilegeGateway.isElevated()) {
+            spatialSession.privilegeGateway.requestShizukuPermission()
+        }
         refreshAppCatalog(context)
     }
 
@@ -94,9 +97,12 @@ class ControllerViewModel(
         viewModelScope.launch {
             val apps =
                 withContext(Dispatchers.IO) {
-                    AppCatalog.listLauncherApps(context.applicationContext)
+                    runCatching { AppCatalog.listLauncherApps(context.applicationContext) }
+                        .onFailure { Log.e("SpatialDex", "launcher catalog failed", it) }
+                        .getOrDefault(emptyList())
                 }
-            _launcherApps.value = apps
+            Log.i("SpatialDex", "launcher catalog size=${apps.size}")
+            spatialSession.setLauncherApps(apps)
         }
     }
 
@@ -143,6 +149,24 @@ class ControllerViewModel(
     fun onLaunchApp(app: LaunchableApp) {
         spatialSession.launchAppOnPanel(app)
     }
+
+    fun onDesktopHome() {
+        spatialSession.showDesktopHome()
+    }
+
+    fun onDesktopBack() {
+        spatialSession.sendBack()
+    }
+
+    fun onDesktopCloseLauncher() {
+        spatialSession.closeDesktopHome()
+    }
+
+    fun onCycleDesktopView() {
+        spatialSession.cycleDesktopView()
+    }
+
+    fun desktopViewLabel(): String = spatialSession.desktopViewLabel()
 
     fun onFocusPanel(slotId: String) {
         spatialSession.multiPanelManager.focus(slotId)

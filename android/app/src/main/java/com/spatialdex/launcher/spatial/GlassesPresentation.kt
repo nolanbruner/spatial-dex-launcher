@@ -33,4 +33,36 @@ interface GlassesPresentation {
     ) = Unit
 
     fun wasVideoPanelActive(): Boolean
+
+    fun bindDesktopHome(
+        apps: List<com.spatialdex.privilege.LaunchableApp>,
+        visible: Boolean,
+        onLaunchApp: (com.spatialdex.privilege.LaunchableApp) -> Unit,
+        onHome: () -> Unit,
+        onApps: () -> Unit,
+        onRecenter: () -> Unit,
+        onBack: () -> Unit = {},
+        onSwitchView: () -> Unit = {},
+        onCloseLauncher: () -> Unit = {},
+        viewLabel: String = "View",
+        canCloseLauncher: Boolean = false,
+        emptyBackdrop: Boolean = false,
+        statusLine: String? = null,
+    ) = Unit
+
+    fun hoverDesktopHome(normalizedX: Float, normalizedY: Float) = Unit
+
+    fun desktopToolbarVisible(): Boolean = false
+
+    fun clickDesktopHome(normalizedX: Float, normalizedY: Float) = Unit
+
+    fun scrollDesktopHome(
+        normalizedX: Float,
+        normalizedY: Float,
+        vScroll: Float,
+        hScroll: Float,
+    ) = Unit
+
+    /** True when a glasses tap should hit the home launcher or hover toolbar. */
+    fun desktopOverlayConsumesClick(normalizedX: Float, normalizedY: Float): Boolean = false
 }
