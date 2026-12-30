@@ -42,6 +42,8 @@ class ControllerViewModel(
 
     val launcherApps: StateFlow<List<LaunchableApp>> = spatialSession.launcherApps
     val desktopHomeVisible: StateFlow<Boolean> = spatialSession.desktopHomeVisible
+    val desktopSearchQuery: StateFlow<String> = spatialSession.desktopSearchQuery
+    val desktopSearchActive: StateFlow<Boolean> = spatialSession.desktopSearchActive
 
     init {
         viewModelScope.launch {
@@ -152,6 +154,14 @@ class ControllerViewModel(
 
     fun onDesktopHome() {
         spatialSession.showDesktopHome()
+    }
+
+    fun onDesktopSearchQuery(query: String) {
+        spatialSession.setDesktopSearchQuery(query)
+    }
+
+    fun onDesktopSearchActivated() {
+        spatialSession.activateDesktopSearch()
     }
 
     fun onDesktopBack() {

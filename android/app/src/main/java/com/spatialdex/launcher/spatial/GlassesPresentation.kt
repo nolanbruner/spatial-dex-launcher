@@ -48,6 +48,9 @@ interface GlassesPresentation {
         canCloseLauncher: Boolean = false,
         emptyBackdrop: Boolean = false,
         statusLine: String? = null,
+        searchQuery: String = "",
+        onSearchQueryChange: (String) -> Unit = {},
+        onSearchActivated: () -> Unit = {},
     ) = Unit
 
     fun hoverDesktopHome(normalizedX: Float, normalizedY: Float) = Unit

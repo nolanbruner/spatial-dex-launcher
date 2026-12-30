@@ -60,6 +60,7 @@ class SpatialPresentation(
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window?.applyImmersivePresentation()
+        window?.keepPhoneImeTarget()
         surfaceView = SurfaceView(context)
         surfaceView.setZOrderOnTop(false)
         surfaceView.setZOrderMediaOverlay(false)
@@ -223,6 +224,9 @@ class SpatialPresentation(
         canCloseLauncher: Boolean,
         emptyBackdrop: Boolean,
         statusLine: String?,
+        searchQuery: String,
+        onSearchQueryChange: (String) -> Unit,
+        onSearchActivated: () -> Unit,
     ) {
         if (!::desktopHome.isInitialized) return
         desktopHome.apps = apps
@@ -231,6 +235,12 @@ class SpatialPresentation(
         desktopHome.emptyBackdrop = emptyBackdrop
         desktopHomeVisible = visible
         desktopHome.statusLine = statusLine
+        if (desktopHome.searchQuery != searchQuery) {
+            desktopHome.pageIndex = 0
+        }
+        desktopHome.searchQuery = searchQuery
+        desktopHome.onSearchQueryChange = onSearchQueryChange
+        desktopHome.onSearchActivated = onSearchActivated
         desktopHome.onLaunchApp = onLaunchApp
         desktopHome.onHome = onHome
         desktopHome.onApps = onApps

@@ -39,6 +39,11 @@ internal fun Window.applyImmersivePresentation() {
         )
 }
 
+/** Keep the glasses Presentation from taking the IME away from the phone Activity. */
+internal fun Window.keepPhoneImeTarget() {
+    addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+}
+
 /** Restore phone status/nav chrome after the glasses session releases the pointer. */
 internal fun Window.restorePhoneSystemBars() {
     clearFlags(
