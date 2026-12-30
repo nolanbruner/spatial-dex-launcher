@@ -9,6 +9,9 @@ import android.view.View
 /**
  * Pointer drawn in the Presentation window layer above the content [android.view.SurfaceView].
  * A View (not a second SurfaceView) so z-order stays above VirtualDisplay / Filament surfaces.
+ *
+ * TODO: after the spatial home redesign, jump the cursor from an open app to the header
+ * instead of leaving it floating over empty home space. Keep the cursor until that pass.
  */
 class CursorOverlayView
     @JvmOverloads

@@ -65,4 +65,10 @@ interface GlassesPresentation {
 
     /** True when a glasses tap should hit the home launcher or hover toolbar. */
     fun desktopOverlayConsumesClick(normalizedX: Float, normalizedY: Float): Boolean = false
+
+    fun focusDesktopLibrary() = Unit
+
+    fun clearDesktopLibraryFocus() = Unit
+
+    fun handleDesktopHomeKey(event: KeyEvent): Boolean = false
 }

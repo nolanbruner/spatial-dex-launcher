@@ -5,60 +5,71 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.material.icons.filled.ViewInAr
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import com.spatialdex.launcher.ui.HiddenPointerIcon
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.spatialdex.launcher.ui.HiddenPointerIcon
 import com.spatialdex.launcher.ui.theme.XrTokens
 import com.spatialdex.privilege.LaunchableApp
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.delay
 
-// TODO: improve desktop UI/UX. Home and Apps still do the same thing, the phone
-// controller still shows debug chrome, and the launcher/toolbar layout is a
-// first-pass grid rather than a finished desktop.
 @Composable
 fun DesktopHomeScreen(
     apps: List<LaunchableApp>,
@@ -67,23 +78,35 @@ fun DesktopHomeScreen(
     onApps: () -> Unit = {},
     onRecenter: () -> Unit = {},
     onBack: () -> Unit = {},
-    onSwitchView: () -> Unit = {},
-    onCloseLauncher: () -> Unit = {},
-    viewLabel: String = "View",
-    canCloseLauncher: Boolean = false,
     modifier: Modifier = Modifier,
-    glassesChrome: Boolean = false,
     statusLine: String? = null,
     showLauncher: Boolean = true,
     toolbarVisible: Boolean = false,
-    emptyBackdrop: Boolean = false,
     hideSystemPointer: Boolean = false,
+    searchQuery: String = "",
+    onSearchQueryChange: (String) -> Unit = {},
+    appsFocused: Boolean = false,
+    pointerNx: Float = 0.5f,
+    pointerNy: Float = 0.5f,
+    onHitRegionsChanged: (DesktopHomeHitRegions) -> Unit = {},
 ) {
-    val compact = !glassesChrome
     val context = LocalContext.current
     val hiddenPointer = remember(context) { HiddenPointerIcon.compose(context) }
+    var headerRect by remember { mutableStateOf<NormalizedRect?>(null) }
+    var libraryRect by remember { mutableStateOf<NormalizedRect?>(null) }
+    var toolbarRect by remember { mutableStateOf<NormalizedRect?>(null) }
 
-    Box(
+    fun publishRegions() {
+        onHitRegionsChanged(
+            DesktopHomeHitRegions(
+                header = headerRect,
+                library = libraryRect,
+                toolbar = toolbarRect,
+            ),
+        )
+    }
+
+    BoxWithConstraints(
         modifier =
             modifier
                 .fillMaxSize()
@@ -95,166 +118,288 @@ fun DesktopHomeScreen(
                     },
                 )
                 .background(
-                    when {
-                        showLauncher && glassesChrome -> MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f)
-                        showLauncher -> MaterialTheme.colorScheme.surface
-                        emptyBackdrop -> MaterialTheme.colorScheme.surface
-                        else -> MaterialTheme.colorScheme.scrim.copy(alpha = 0f)
+                    if (showLauncher) {
+                        MaterialTheme.colorScheme.scrim.copy(alpha = XrTokens.HomeScrimAlpha)
+                    } else {
+                        MaterialTheme.colorScheme.scrim.copy(alpha = 0f)
                     },
                 ),
     ) {
+        val rootW = constraints.maxWidth.coerceAtLeast(1).toFloat()
+        val rootH = constraints.maxHeight.coerceAtLeast(1).toFloat()
+
+        fun Rect.toNormalized(): NormalizedRect =
+            NormalizedRect(
+                left = (left / rootW).coerceIn(0f, 1f),
+                top = (top / rootH).coerceIn(0f, 1f),
+                right = (right / rootW).coerceIn(0f, 1f),
+                bottom = (bottom / rootH).coerceIn(0f, 1f),
+            )
+
         if (showLauncher) {
             Column(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .padding(
-                            horizontal = if (compact) 12.dp else 32.dp,
-                            vertical = if (compact) 8.dp else 20.dp,
-                        )
-                        .padding(bottom = if (toolbarVisible) 88.dp else 0.dp),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+                        .padding(horizontal = 36.dp, vertical = 20.dp)
+                        .padding(bottom = if (toolbarVisible) 72.dp else 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Surface(
+                SpatialHomeHeader(
+                    appCount = apps.size,
+                    statusLine = statusLine,
+                    searchQuery = searchQuery,
+                    onSearchQueryChange = onSearchQueryChange,
+                    appsFocused = appsFocused,
                     modifier =
                         Modifier
-                            .widthIn(max = 1280.dp)
+                            .fillMaxWidth()
+                            .onGloballyPositioned { coords ->
+                                headerRect = coords.boundsInRoot().toNormalized()
+                                publishRegions()
+                            },
+                )
+                Spacer(Modifier.height(18.dp))
+                SpatialAppLibrary(
+                    apps = apps,
+                    searchQuery = searchQuery,
+                    pointerNx = pointerNx,
+                    pointerNy = pointerNy,
+                    rootWidth = rootW,
+                    rootHeight = rootH,
+                    onLaunchApp = onLaunchApp,
+                    modifier =
+                        Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .fillMaxHeight(),
-                    shape = RoundedCornerShape(XrTokens.PanelCorner),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    tonalElevation = 6.dp,
-                    shadowElevation = 10.dp,
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxSize().padding(if (compact) 12.dp else 28.dp),
-                        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 16.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "Home",
-                                    style =
-                                        if (compact) {
-                                            MaterialTheme.typography.titleMedium
-                                        } else {
-                                            MaterialTheme.typography.headlineSmall
-                                        },
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    if (apps.isEmpty()) {
-                                        "Loading your apps…"
-                                    } else if (compact) {
-                                        "${apps.size} apps"
-                                    } else {
-                                        "Tap an app to open it  ·  ${apps.size} apps"
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (canCloseLauncher) {
-                                IconButton(
-                                    onClick = onCloseLauncher,
-                                    modifier =
-                                        Modifier
-                                            .defaultMinSize(
-                                                minWidth = XrTokens.MinTarget,
-                                                minHeight = XrTokens.MinTarget,
-                                            )
-                                            .semantics { contentDescription = "Close app launcher" },
-                                ) {
-                                    Icon(
-                                        Icons.Filled.KeyboardArrowDown,
-                                        contentDescription = null,
-                                    )
-                                }
-                            }
-                        }
-                        if (statusLine != null) {
-                            Text(
-                                statusLine,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = if (compact) 2 else 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        when {
-                            apps.isEmpty() ->
-                                Text(
-                                    "Loading apps…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            else ->
-                                LazyVerticalGrid(
-                                    columns = GridCells.Adaptive(minSize = if (compact) 76.dp else 112.dp),
-                                    modifier = Modifier.fillMaxWidth().weight(1f),
-                                    contentPadding = PaddingValues(bottom = 12.dp, top = 4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp),
-                                ) {
-                                    items(apps, key = { it.packageName + "/" + it.activityName }) { app ->
-                                        AppTile(app = app, compact = compact, onClick = { onLaunchApp(app) })
-                                    }
-                                }
-                        }
-                    }
-                }
+                            .onGloballyPositioned { coords ->
+                                libraryRect = coords.boundsInRoot().toNormalized()
+                                publishRegions()
+                            },
+                )
             }
         }
 
         if (toolbarVisible) {
-            DesktopToolbar(
-                compact = compact,
+            SpatialHomeToolbar(
                 onBack = onBack,
                 onHome = onHome,
                 onApps = onApps,
                 onRecenter = onRecenter,
-                onSwitchView = onSwitchView,
-                viewLabel = viewLabel,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier =
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 16.dp)
+                        .onGloballyPositioned { coords ->
+                            toolbarRect = coords.boundsInRoot().toNormalized()
+                            publishRegions()
+                        },
             )
         }
     }
 }
 
 @Composable
-private fun DesktopToolbar(
-    compact: Boolean,
+fun SpatialHomeHeader(
+    appCount: Int,
+    statusLine: String?,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    appsFocused: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    var now by remember { mutableStateOf(LocalDateTime.now()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = LocalDateTime.now()
+            delay(15_000)
+        }
+    }
+    val timeText = remember(now) { now.format(DateTimeFormatter.ofPattern("h:mm")) }
+    val dateText = remember(now) { now.format(DateTimeFormatter.ofPattern("EEE, MMM d")) }
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            timeText,
+            style = MaterialTheme.typography.headlineMedium.copy(fontSize = 40.sp, lineHeight = 44.sp),
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            dateText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (statusLine != null) {
+            Text(
+                statusLine,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else if (appCount == 0) {
+            Text(
+                "Loading apps…",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        SpatialSearchField(
+            query = searchQuery,
+            onQueryChange = onSearchQueryChange,
+            focused = appsFocused,
+            modifier = Modifier.widthIn(max = XrTokens.SearchMaxWidth).fillMaxWidth(0.42f),
+        )
+    }
+}
+
+@Composable
+private fun SpatialSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    focused: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(24.dp)
+    Row(
+        modifier =
+            modifier
+                .height(XrTokens.SearchHeight)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f))
+                .border(
+                    width = if (focused) 2.dp else 1.dp,
+                    color =
+                        if (focused) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                        },
+                    shape = shape,
+                )
+                .padding(horizontal = 14.dp)
+                .semantics { contentDescription = "Search apps" },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            Icons.Filled.Search,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+        BasicTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            singleLine = true,
+            textStyle =
+                MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            modifier = Modifier.weight(1f),
+            decorationBox = { inner ->
+                if (query.isEmpty()) {
+                    Text(
+                        "Search apps",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                inner()
+            },
+        )
+    }
+}
+
+@Composable
+fun SpatialAppLibrary(
+    apps: List<LaunchableApp>,
+    searchQuery: String,
+    pointerNx: Float,
+    pointerNy: Float,
+    rootWidth: Float,
+    rootHeight: Float,
+    onLaunchApp: (LaunchableApp) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val filtered =
+        remember(apps, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) {
+                apps
+            } else {
+                apps.filter { it.label.contains(q, ignoreCase = true) }
+            }
+        }
+    Box(modifier = modifier, contentAlignment = Alignment.TopCenter) {
+        when {
+            apps.isEmpty() ->
+                Text(
+                    "Loading apps…",
+                    modifier = Modifier.align(Alignment.Center),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            filtered.isEmpty() ->
+                Text(
+                    "No apps match “$searchQuery”",
+                    modifier = Modifier.align(Alignment.Center),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            else ->
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = XrTokens.HomeIconCell),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(filtered, key = { it.packageName + "/" + it.activityName }) { app ->
+                        SpatialAppTile(
+                            app = app,
+                            pointerNx = pointerNx,
+                            pointerNy = pointerNy,
+                            rootWidth = rootWidth,
+                            rootHeight = rootHeight,
+                            onClick = { onLaunchApp(app) },
+                        )
+                    }
+                }
+        }
+    }
+}
+
+@Composable
+fun SpatialHomeToolbar(
     onBack: () -> Unit,
     onHome: () -> Unit,
     onApps: () -> Unit,
     onRecenter: () -> Unit,
-    onSwitchView: () -> Unit,
-    viewLabel: String,
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier,
         shape = RoundedCornerShape(32.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        tonalElevation = 8.dp,
-        shadowElevation = 12.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.90f),
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ToolbarAction(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack, compact, Modifier.weight(1f))
-            ToolbarAction(Icons.Filled.Home, "Home", onHome, compact, Modifier.weight(1f))
-            ToolbarAction(Icons.Filled.Apps, "Apps", onApps, compact, Modifier.weight(1f))
-            ToolbarAction(Icons.Filled.ViewInAr, viewLabel, onSwitchView, compact, Modifier.weight(1f))
-            ToolbarAction(Icons.Filled.MyLocation, "Recenter", onRecenter, compact, Modifier.weight(1f))
+            ToolbarAction(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
+            ToolbarAction(Icons.Filled.Home, "Home", onHome)
+            ToolbarAction(Icons.Filled.Apps, "Apps", onApps)
+            ToolbarAction(Icons.Filled.MyLocation, "Recenter", onRecenter)
         }
     }
 }
@@ -264,60 +409,70 @@ private fun ToolbarAction(
     icon: ImageVector,
     label: String,
     onClick: () -> Unit,
-    compact: Boolean,
-    modifier: Modifier = Modifier,
 ) {
-    FilledTonalButton(
-        onClick = onClick,
+    Box(
         modifier =
-            modifier
-                .defaultMinSize(minWidth = XrTokens.MinTarget, minHeight = XrTokens.MinTarget)
+            Modifier
+                .size(XrTokens.HomeAction)
+                .clip(CircleShape)
+                .clickable(onClick = onClick)
                 .semantics { contentDescription = label },
-        contentPadding = PaddingValues(horizontal = if (compact) 6.dp else 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Icon(
             icon,
             contentDescription = null,
-            modifier = Modifier.size(if (compact) 20.dp else XrTokens.MinAffordance),
+            modifier = Modifier.size(26.dp),
+            tint = MaterialTheme.colorScheme.onSurface,
         )
-        if (!compact) {
-            Spacer(Modifier.size(8.dp))
-            Text(
-                label,
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
     }
 }
 
 @Composable
-private fun AppTile(
+private fun SpatialAppTile(
     app: LaunchableApp,
-    compact: Boolean,
+    pointerNx: Float,
+    pointerNy: Float,
+    rootWidth: Float,
+    rootHeight: Float,
     onClick: () -> Unit,
 ) {
+    var hovered by remember { mutableStateOf(false) }
     Column(
         modifier =
             Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f))
-                .clickable(onClick = onClick)
-                .padding(if (compact) 6.dp else 10.dp)
+                .width(XrTokens.HomeIconCell)
                 .defaultMinSize(minWidth = XrTokens.MinTarget, minHeight = XrTokens.MinTarget)
+                .onGloballyPositioned { coords ->
+                    val bounds = coords.boundsInRoot()
+                    hovered =
+                        bounds.contains(
+                            Offset(pointerNx * rootWidth, pointerNy * rootHeight),
+                        )
+                }
+                .clip(RoundedCornerShape(20.dp))
+                .background(
+                    if (hovered) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                    } else {
+                        MaterialTheme.colorScheme.scrim.copy(alpha = 0f)
+                    },
+                )
+                .clickable(onClick = onClick)
+                .padding(horizontal = 6.dp, vertical = 8.dp)
                 .semantics { contentDescription = app.label },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        AppIcon(app, compact = compact)
-        Spacer(Modifier.height(if (compact) 4.dp else 8.dp))
+        AppIcon(app, hovered = hovered)
+        Spacer(Modifier.height(6.dp))
         Text(
             app.label,
-            style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
-            maxLines = if (compact) 1 else 2,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 108.dp),
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
@@ -325,30 +480,44 @@ private fun AppTile(
 @Composable
 private fun AppIcon(
     app: LaunchableApp,
-    compact: Boolean = false,
+    hovered: Boolean,
 ) {
-    val iconSize = if (compact) 48.dp else 64.dp
     val bitmap = remember(app.packageName, app.activityName, app.icon) { app.icon?.toImageBitmap() }
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap,
-            contentDescription = null,
-            modifier = Modifier.size(iconSize).clip(RoundedCornerShape(18.dp)),
-        )
-    } else {
-        Box(
-            modifier =
-                Modifier
-                    .size(iconSize)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                app.label.take(1).uppercase(),
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
+    val ring =
+        if (hovered) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0f)
+        }
+    Box(
+        modifier =
+            Modifier
+                .size(XrTokens.HomeIcon)
+                .border(if (hovered) 2.dp else 0.dp, ring, CircleShape)
+                .padding(2.dp)
+                .clip(CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().clip(CircleShape),
             )
+        } else {
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    app.label.take(1).uppercase(),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
         }
     }
 }

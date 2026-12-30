@@ -105,6 +105,18 @@ private val XrTypography =
                 lineHeight = 32.sp,
                 fontWeight = FontWeight.Bold,
             ),
+        headlineMedium =
+            TextStyle(
+                fontSize = 28.sp,
+                lineHeight = 36.sp,
+                fontWeight = FontWeight.Bold,
+            ),
+        titleLarge =
+            TextStyle(
+                fontSize = 22.sp,
+                lineHeight = 28.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
         labelLarge =
             TextStyle(
                 fontSize = 14.sp,

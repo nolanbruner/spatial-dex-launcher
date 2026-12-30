@@ -253,6 +253,20 @@ class VideoPresentation2D(
     override fun desktopOverlayConsumesClick(normalizedX: Float, normalizedY: Float): Boolean =
         ::desktopHome.isInitialized && desktopHome.consumesClick(normalizedX, normalizedY)
 
+    override fun focusDesktopLibrary() {
+        if (!::desktopHome.isInitialized) return
+        desktopHome.appsFocused = true
+        desktopHome.applyVisibility()
+    }
+
+    override fun clearDesktopLibraryFocus() {
+        if (!::desktopHome.isInitialized) return
+        desktopHome.appsFocused = false
+    }
+
+    override fun handleDesktopHomeKey(event: KeyEvent): Boolean =
+        ::desktopHome.isInitialized && desktopHome.handleSearchKey(event)
+
     override fun wasVideoPanelActive(): Boolean =
         contentMode == Content.Video &&
             panelVideoPlayer.state.value.phase == MediaPlaybackPhase.Playing

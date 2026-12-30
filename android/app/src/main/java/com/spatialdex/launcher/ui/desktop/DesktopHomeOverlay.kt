@@ -1,8 +1,10 @@
 package com.spatialdex.launcher.ui.desktop
 
 import android.app.Activity
+import android.graphics.Color
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
@@ -19,11 +21,7 @@ import com.spatialdex.launcher.ui.theme.ControllerTheme
 import com.spatialdex.privilege.LaunchableApp
 
 /**
- * Glasses Presentation host for the shared desktop launcher and hover toolbar.
- *
- * TODO: improve desktop UI/UX. Once the toolbar is shown it still consumes the
- * bottom band down to TOOLBAR_HIDE_Y, and launcher scrolling is a synthesized
- * swipe rather than native list scrolling.
+ * Glasses Presentation host for the spatial home and hover toolbar.
  */
 class DesktopHomeOverlay(
     private val activity: Activity,
@@ -43,6 +41,11 @@ class DesktopHomeOverlay(
     var canCloseLauncher by mutableStateOf(false)
     var emptyBackdrop by mutableStateOf(false)
     var statusLine by mutableStateOf<String?>(null)
+    var searchQuery by mutableStateOf("")
+    var appsFocused by mutableStateOf(false)
+    var pointerNx by mutableStateOf(0.5f)
+    var pointerNy by mutableStateOf(0.5f)
+    var hitRegions by mutableStateOf(DesktopHomeHitRegions())
 
     lateinit var view: ComposeView
         private set
@@ -52,11 +55,13 @@ class DesktopHomeOverlay(
         val savedStateOwner = activity as SavedStateRegistryOwner
         root.setViewTreeLifecycleOwner(lifecycleOwner)
         root.setViewTreeSavedStateRegistryOwner(savedStateOwner)
+        val uiContext = activity.glassesUiContext()
         view =
-            ComposeView(activity).apply {
+            ComposeView(uiContext).apply {
                 setViewTreeLifecycleOwner(lifecycleOwner)
                 setViewTreeSavedStateRegistryOwner(savedStateOwner)
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+                setBackgroundColor(Color.TRANSPARENT)
                 isClickable = true
                 isFocusable = true
                 setContent {
@@ -65,19 +70,25 @@ class DesktopHomeOverlay(
                             apps = apps,
                             onLaunchApp = onLaunchApp,
                             onHome = onHome,
-                            onApps = onApps,
+                            onApps = {
+                                appsFocused = true
+                                onApps()
+                            },
                             onRecenter = onRecenter,
                             onBack = onBack,
-                            onSwitchView = onSwitchView,
-                            onCloseLauncher = onCloseLauncher,
-                            viewLabel = viewLabel,
-                            canCloseLauncher = canCloseLauncher,
-                            glassesChrome = true,
                             statusLine = statusLine,
                             showLauncher = launcherVisible,
-                            toolbarVisible = toolbarVisible,
-                            emptyBackdrop = emptyBackdrop,
+                            toolbarVisible = toolbarVisible || launcherVisible,
                             hideSystemPointer = true,
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = {
+                                searchQuery = it
+                                appsFocused = true
+                            },
+                            appsFocused = appsFocused,
+                            pointerNx = pointerNx,
+                            pointerNy = pointerNy,
+                            onHitRegionsChanged = { hitRegions = it },
                         )
                     }
                 }
@@ -100,18 +111,29 @@ class DesktopHomeOverlay(
 
     fun applyVisibility() {
         if (!::view.isInitialized) return
+        if (launcherVisible) {
+            toolbarVisible = true
+        } else if (pointerNy < TOOLBAR_HIDE_Y) {
+            toolbarVisible = false
+        }
         view.visibility = if (visible) View.VISIBLE else View.GONE
         view.isClickable = launcherVisible || toolbarVisible
         view.isFocusable = launcherVisible || toolbarVisible
+        if (!launcherVisible) {
+            appsFocused = false
+        }
     }
 
     fun setHover(
         nx: Float,
         ny: Float,
     ) {
-        val y = ny.coerceIn(0f, 1f)
+        pointerNx = nx.coerceIn(0f, 1f)
+        pointerNy = ny.coerceIn(0f, 1f)
+        val y = pointerNy
         toolbarVisible =
             when {
+                launcherVisible -> true
                 y >= TOOLBAR_SHOW_Y -> true
                 y < TOOLBAR_HIDE_Y -> false
                 else -> toolbarVisible
@@ -119,13 +141,24 @@ class DesktopHomeOverlay(
         applyVisibility()
     }
 
-    fun consumesClick(nx: Float, ny: Float): Boolean {
+    fun consumesClick(
+        nx: Float,
+        ny: Float,
+    ): Boolean {
         if (!::view.isInitialized || view.visibility != View.VISIBLE) return false
-        if (launcherVisible) return true
-        return toolbarVisible && ny.coerceIn(0f, 1f) >= TOOLBAR_HIDE_Y
+        val x = nx.coerceIn(0f, 1f)
+        val y = ny.coerceIn(0f, 1f)
+        if (launcherVisible) {
+            if (!hitRegions.isReady) return true
+            return hitRegions.hitsInteractive(x, y) || (toolbarVisible && y >= TOOLBAR_HIDE_Y)
+        }
+        return toolbarVisible && (hitRegions.toolbar?.contains(x, y) == true || y >= TOOLBAR_HIDE_Y)
     }
 
-    fun clickAt(nx: Float, ny: Float) {
+    fun clickAt(
+        nx: Float,
+        ny: Float,
+    ) {
         if (!consumesClick(nx, ny)) return
         val w = view.width.coerceAtLeast(1)
         val h = view.height.coerceAtLeast(1)
@@ -146,7 +179,7 @@ class DesktopHomeOverlay(
         vScroll: Float,
         hScroll: Float,
     ) {
-        if (!launcherVisible || !consumesClick(nx, ny)) return
+        if (!launcherVisible) return
         val w = view.width.coerceAtLeast(1)
         val h = view.height.coerceAtLeast(1)
         val x = nx.coerceIn(0f, 1f) * w
@@ -212,6 +245,35 @@ class DesktopHomeOverlay(
         up.recycle()
     }
 
+    fun handleSearchKey(event: KeyEvent): Boolean {
+        if (!launcherVisible) return false
+        if (event.action != KeyEvent.ACTION_DOWN) {
+            return event.keyCode == KeyEvent.KEYCODE_DEL ||
+                event.unicodeChar != 0 ||
+                event.keyCode == KeyEvent.KEYCODE_SEARCH
+        }
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> {
+                if (searchQuery.isNotEmpty()) {
+                    searchQuery = searchQuery.dropLast(1)
+                }
+                appsFocused = true
+                return true
+            }
+            KeyEvent.KEYCODE_SEARCH, KeyEvent.KEYCODE_DPAD_CENTER -> {
+                appsFocused = true
+                return true
+            }
+        }
+        val ch = event.unicodeChar
+        if (ch != 0 && !event.isCtrlPressed && !event.isAltPressed) {
+            searchQuery += ch.toChar()
+            appsFocused = true
+            return true
+        }
+        return false
+    }
+
     private fun obtain(
         time: Long,
         action: Int,
@@ -221,8 +283,6 @@ class DesktopHomeOverlay(
         MotionEvent.obtain(time, time, action, x, y, 0)
 
     companion object {
-        // Show only at the very bottom edge so video playback controls stay reachable.
-        // Once visible, keep the bar up while the pointer is over the toolbar buttons.
         const val TOOLBAR_SHOW_Y = 0.975f
         const val TOOLBAR_HIDE_Y = 0.88f
     }

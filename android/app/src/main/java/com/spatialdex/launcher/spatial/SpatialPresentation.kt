@@ -269,6 +269,20 @@ class SpatialPresentation(
     override fun desktopOverlayConsumesClick(normalizedX: Float, normalizedY: Float): Boolean =
         ::desktopHome.isInitialized && desktopHome.consumesClick(normalizedX, normalizedY)
 
+    override fun focusDesktopLibrary() {
+        if (!::desktopHome.isInitialized) return
+        desktopHome.appsFocused = true
+        desktopHome.applyVisibility()
+    }
+
+    override fun clearDesktopLibraryFocus() {
+        if (!::desktopHome.isInitialized) return
+        desktopHome.appsFocused = false
+    }
+
+    override fun handleDesktopHomeKey(event: KeyEvent): Boolean =
+        ::desktopHome.isInitialized && desktopHome.handleSearchKey(event)
+
     private fun ensureFilamentScene(holder: SurfaceHolder) {
         if (!isShowing) return
         try {

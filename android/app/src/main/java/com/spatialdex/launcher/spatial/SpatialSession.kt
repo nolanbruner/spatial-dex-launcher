@@ -138,7 +138,16 @@ class SpatialSession(
     fun showDesktopHome() {
         _desktopHomeVisible.value = true
         publishDesktopHome()
+        val glasses = presentation as? GlassesPresentation
+        activity.runOnUiThread { glasses?.clearDesktopLibraryFocus() }
         paintCursor(mouseNx, mouseNy, pressed = false)
+    }
+
+    fun showDesktopApps() {
+        showDesktopHome()
+        val glasses = presentation as? GlassesPresentation ?: return
+        activity.runOnUiThread { glasses.focusDesktopLibrary() }
+        Log.i(TAG, "showDesktopApps — focusing spatial library search")
     }
 
     fun hideDesktopHome() {
@@ -183,7 +192,7 @@ class SpatialSession(
                 visible = _desktopHomeVisible.value,
                 onLaunchApp = { app -> launchAppOnPanel(app) },
                 onHome = { showDesktopHome() },
-                onApps = { showDesktopHome() },
+                onApps = { showDesktopApps() },
                 onRecenter = { recenter { repository.pose.value } },
                 onBack = { sendBack() },
                 onSwitchView = { cycleDesktopView() },
@@ -405,6 +414,11 @@ class SpatialSession(
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_UP) sendBack()
             return true
+        }
+        if (_desktopHomeVisible.value) {
+            val glasses = presentation as? GlassesPresentation
+            // Search typing stays on the spatial home instead of the hidden panel.
+            if (glasses?.handleDesktopHomeKey(event) == true) return true
         }
         // Copy — framework recycles the original after dispatch.
         keyInjectQueue.trySend(KeyEvent(event))
