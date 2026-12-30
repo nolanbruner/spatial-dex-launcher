@@ -19,17 +19,22 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -43,6 +48,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUp
@@ -50,9 +58,13 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.spatialdex.launcher.domain.ConnectionPhase
@@ -75,6 +87,8 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
     val focused by viewModel.focusedPanelId.collectAsState()
     val lastInject by viewModel.lastInject.collectAsState()
     val homeVisible by viewModel.desktopHomeVisible.collectAsState()
+    val searchQuery by viewModel.desktopSearchQuery.collectAsState()
+    val searchActive by viewModel.desktopSearchActive.collectAsState()
     val targetDisplay = DisplayDiscovery.findPresentationDisplay(context)
     var settingsOpen by remember { mutableStateOf(false) }
     val hiddenPointer = remember(context) { HiddenPointerIcon.compose(context) }
@@ -197,6 +211,15 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
                 }
             }
 
+            if (glassesReady && homeVisible) {
+                CompanionSearchField(
+                    query = searchQuery,
+                    active = searchActive,
+                    onQueryChange = viewModel::onDesktopSearchQuery,
+                    onActivated = viewModel::onDesktopSearchActivated,
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -266,6 +289,59 @@ fun ControllerScreen(viewModel: ControllerViewModel) {
             Spacer(Modifier.height(12.dp))
         }
     }
+}
+
+@Composable
+private fun CompanionSearchField(
+    query: String,
+    active: Boolean,
+    onQueryChange: (String) -> Unit,
+    onActivated: () -> Unit,
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+
+    LaunchedEffect(active) {
+        if (active) {
+            focusRequester.requestFocus()
+            keyboard?.show()
+            val imm = context.getSystemService(InputMethodManager::class.java)
+            view.post {
+                imm?.showSoftInput(view.findFocus() ?: view, InputMethodManager.SHOW_IMPLICIT)
+            }
+        } else {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
+
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+                .onFocusChanged { state ->
+                    if (state.isFocused) onActivated()
+                }
+                .semantics { contentDescription = "Search apps on glasses" },
+        singleLine = true,
+        label = { Text("Search glasses apps") },
+        placeholder = { Text("Type here to filter the glasses launcher") },
+        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions =
+            KeyboardActions(
+                onSearch = {
+                    keyboard?.hide()
+                    focusManager.clearFocus()
+                },
+            ),
+    )
 }
 
 @Composable

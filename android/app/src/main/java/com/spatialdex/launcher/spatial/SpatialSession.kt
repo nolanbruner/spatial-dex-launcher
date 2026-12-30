@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import com.spatialdex.launcher.device.GlassesRepository
 import com.spatialdex.launcher.ui.HiddenPointerIcon
@@ -74,6 +75,12 @@ class SpatialSession(
     private val _desktopHomeVisible = MutableStateFlow(true)
     val desktopHomeVisible: StateFlow<Boolean> = _desktopHomeVisible.asStateFlow()
 
+    private val _desktopSearchQuery = MutableStateFlow("")
+    val desktopSearchQuery: StateFlow<String> = _desktopSearchQuery.asStateFlow()
+
+    private val _desktopSearchActive = MutableStateFlow(false)
+    val desktopSearchActive: StateFlow<Boolean> = _desktopSearchActive.asStateFlow()
+
     fun clearDesktopLaunchHint() {
         _desktopLaunchHint.value = null
     }
@@ -137,6 +144,7 @@ class SpatialSession(
 
     fun showDesktopHome() {
         _desktopHomeVisible.value = true
+        _desktopSearchActive.value = false
         publishDesktopHome()
         val glasses = presentation as? GlassesPresentation
         activity.runOnUiThread { glasses?.clearDesktopLibraryFocus() }
@@ -145,13 +153,31 @@ class SpatialSession(
 
     fun showDesktopApps() {
         showDesktopHome()
-        val glasses = presentation as? GlassesPresentation ?: return
-        activity.runOnUiThread { glasses.focusDesktopLibrary() }
+        activateDesktopSearch()
         Log.i(TAG, "showDesktopApps — focusing spatial library search")
+    }
+
+    fun activateDesktopSearch() {
+        _desktopHomeVisible.value = true
+        _desktopSearchActive.value = true
+        publishDesktopHome()
+        val glasses = presentation as? GlassesPresentation
+        activity.runOnUiThread {
+            glasses?.focusDesktopLibrary()
+            activity.window?.decorView?.requestFocus()
+        }
+        Log.i(TAG, "activateDesktopSearch — phone keyboard requested")
+    }
+
+    fun setDesktopSearchQuery(query: String) {
+        if (_desktopSearchQuery.value == query) return
+        _desktopSearchQuery.value = query
+        publishDesktopHome()
     }
 
     fun hideDesktopHome() {
         _desktopHomeVisible.value = false
+        _desktopSearchActive.value = false
         publishDesktopHome()
     }
 
@@ -201,6 +227,11 @@ class SpatialSession(
                 canCloseLauncher = true,
                 emptyBackdrop = !hasLivePanelContent(),
                 statusLine = _desktopLaunchHint.value,
+                searchQuery = _desktopSearchQuery.value,
+                onSearchQueryChange = { query ->
+                    _desktopSearchQuery.value = query
+                },
+                onSearchActivated = { activateDesktopSearch() },
             )
         }
     }
@@ -417,6 +448,10 @@ class SpatialSession(
         }
         if (_desktopHomeVisible.value) {
             val glasses = presentation as? GlassesPresentation
+            // Phone IME keys stay on the companion search field.
+            if (_desktopSearchActive.value && !isHardwareKeyboard(event)) {
+                return false
+            }
             // Search typing stays on the spatial home instead of the hidden panel.
             if (glasses?.handleDesktopHomeKey(event) == true) return true
         }
@@ -472,6 +507,13 @@ class SpatialSession(
         val decor = activity.window?.decorView ?: return
         HiddenPointerIcon.applyToTree(decor, true)
         HiddenPointerIcon.applyToTree(presentation?.window?.decorView, true)
+    }
+
+    private fun isHardwareKeyboard(event: KeyEvent): Boolean {
+        val device = event.device ?: return false
+        return !device.isVirtual &&
+            event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
+            device.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
     }
 
     private fun isInjectedPhonePointer(event: MotionEvent): Boolean {

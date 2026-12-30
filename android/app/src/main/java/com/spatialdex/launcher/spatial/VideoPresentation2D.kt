@@ -53,6 +53,7 @@ class VideoPresentation2D(
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window?.applyImmersivePresentation()
+        window?.keepPhoneImeTarget()
         window?.setLayout(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -208,6 +209,9 @@ class VideoPresentation2D(
         canCloseLauncher: Boolean,
         emptyBackdrop: Boolean,
         statusLine: String?,
+        searchQuery: String,
+        onSearchQueryChange: (String) -> Unit,
+        onSearchActivated: () -> Unit,
     ) {
         if (!::desktopHome.isInitialized) return
         desktopHome.apps = apps
@@ -215,6 +219,12 @@ class VideoPresentation2D(
         desktopHome.launcherVisible = visible
         desktopHome.emptyBackdrop = emptyBackdrop
         desktopHome.statusLine = statusLine
+        if (desktopHome.searchQuery != searchQuery) {
+            desktopHome.pageIndex = 0
+        }
+        desktopHome.searchQuery = searchQuery
+        desktopHome.onSearchQueryChange = onSearchQueryChange
+        desktopHome.onSearchActivated = onSearchActivated
         desktopHome.onLaunchApp = onLaunchApp
         desktopHome.onHome = onHome
         desktopHome.onApps = onApps

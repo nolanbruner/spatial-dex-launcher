@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -22,12 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
@@ -49,7 +44,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -68,6 +62,7 @@ import com.spatialdex.launcher.ui.theme.XrTokens
 import com.spatialdex.privilege.LaunchableApp
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.max
 import kotlinx.coroutines.delay
 
 @Composable
@@ -84,7 +79,10 @@ fun DesktopHomeScreen(
     toolbarVisible: Boolean = false,
     hideSystemPointer: Boolean = false,
     searchQuery: String = "",
-    onSearchQueryChange: (String) -> Unit = {},
+    onSearchActivated: () -> Unit = {},
+    pageIndex: Int = 0,
+    onPageIndexChange: (Int) -> Unit = {},
+    onPageCountChange: (Int) -> Unit = {},
     appsFocused: Boolean = false,
     pointerNx: Float = 0.5f,
     pointerNy: Float = 0.5f,
@@ -93,6 +91,7 @@ fun DesktopHomeScreen(
     val context = LocalContext.current
     val hiddenPointer = remember(context) { HiddenPointerIcon.compose(context) }
     var headerRect by remember { mutableStateOf<NormalizedRect?>(null) }
+    var searchRect by remember { mutableStateOf<NormalizedRect?>(null) }
     var libraryRect by remember { mutableStateOf<NormalizedRect?>(null) }
     var toolbarRect by remember { mutableStateOf<NormalizedRect?>(null) }
 
@@ -100,6 +99,7 @@ fun DesktopHomeScreen(
         onHitRegionsChanged(
             DesktopHomeHitRegions(
                 header = headerRect,
+                search = searchRect,
                 library = libraryRect,
                 toolbar = toolbarRect,
             ),
@@ -149,8 +149,12 @@ fun DesktopHomeScreen(
                     appCount = apps.size,
                     statusLine = statusLine,
                     searchQuery = searchQuery,
-                    onSearchQueryChange = onSearchQueryChange,
+                    onSearchActivated = onSearchActivated,
                     appsFocused = appsFocused,
+                    onSearchBounds = { rect ->
+                        searchRect = rect.toNormalized()
+                        publishRegions()
+                    },
                     modifier =
                         Modifier
                             .fillMaxWidth()
@@ -163,6 +167,9 @@ fun DesktopHomeScreen(
                 SpatialAppLibrary(
                     apps = apps,
                     searchQuery = searchQuery,
+                    pageIndex = pageIndex,
+                    onPageIndexChange = onPageIndexChange,
+                    onPageCountChange = onPageCountChange,
                     pointerNx = pointerNx,
                     pointerNy = pointerNy,
                     rootWidth = rootW,
@@ -204,8 +211,9 @@ fun SpatialHomeHeader(
     appCount: Int,
     statusLine: String?,
     searchQuery: String,
-    onSearchQueryChange: (String) -> Unit,
+    onSearchActivated: () -> Unit,
     appsFocused: Boolean,
+    onSearchBounds: (Rect) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var now by remember { mutableStateOf(LocalDateTime.now()) }
@@ -251,9 +259,15 @@ fun SpatialHomeHeader(
         }
         SpatialSearchField(
             query = searchQuery,
-            onQueryChange = onSearchQueryChange,
             focused = appsFocused,
-            modifier = Modifier.widthIn(max = XrTokens.SearchMaxWidth).fillMaxWidth(0.42f),
+            onClick = onSearchActivated,
+            modifier =
+                Modifier
+                    .widthIn(max = XrTokens.SearchMaxWidth)
+                    .fillMaxWidth(0.42f)
+                    .onGloballyPositioned { coords ->
+                        onSearchBounds(coords.boundsInRoot())
+                    },
         )
     }
 }
@@ -261,8 +275,8 @@ fun SpatialHomeHeader(
 @Composable
 private fun SpatialSearchField(
     query: String,
-    onQueryChange: (String) -> Unit,
     focused: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(24.dp)
@@ -282,6 +296,7 @@ private fun SpatialSearchField(
                         },
                     shape = shape,
                 )
+                .clickable(onClick = onClick)
                 .padding(horizontal = 14.dp)
                 .semantics { contentDescription = "Search apps" },
         verticalAlignment = Alignment.CenterVertically,
@@ -293,26 +308,18 @@ private fun SpatialSearchField(
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(20.dp),
         )
-        BasicTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            singleLine = true,
-            textStyle =
-                MaterialTheme.typography.bodyMedium.copy(
-                    color = MaterialTheme.colorScheme.onSurface,
-                ),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            modifier = Modifier.weight(1f),
-            decorationBox = { inner ->
+        Text(
+            text = query.ifEmpty { "Search apps" },
+            style = MaterialTheme.typography.bodyMedium,
+            color =
                 if (query.isEmpty()) {
-                    Text(
-                        "Search apps",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                inner()
-            },
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
     }
 }
@@ -321,6 +328,9 @@ private fun SpatialSearchField(
 fun SpatialAppLibrary(
     apps: List<LaunchableApp>,
     searchQuery: String,
+    pageIndex: Int,
+    onPageIndexChange: (Int) -> Unit,
+    onPageCountChange: (Int) -> Unit,
     pointerNx: Float,
     pointerNy: Float,
     rootWidth: Float,
@@ -337,41 +347,122 @@ fun SpatialAppLibrary(
                 apps.filter { it.label.contains(q, ignoreCase = true) }
             }
         }
-    Box(modifier = modifier, contentAlignment = Alignment.TopCenter) {
+    BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.TopCenter) {
         when {
-            apps.isEmpty() ->
+            apps.isEmpty() -> {
+                LaunchedEffect(Unit) { onPageCountChange(1) }
                 Text(
                     "Loading apps…",
                     modifier = Modifier.align(Alignment.Center),
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            filtered.isEmpty() ->
+            }
+            filtered.isEmpty() -> {
+                LaunchedEffect(searchQuery) { onPageCountChange(1) }
                 Text(
                     "No apps match “$searchQuery”",
                     modifier = Modifier.align(Alignment.Center),
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            else ->
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = XrTokens.HomeIconCell),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(filtered, key = { it.packageName + "/" + it.activityName }) { app ->
-                        SpatialAppTile(
-                            app = app,
-                            pointerNx = pointerNx,
-                            pointerNy = pointerNy,
-                            rootWidth = rootWidth,
-                            rootHeight = rootHeight,
-                            onClick = { onLaunchApp(app) },
-                        )
-                    }
+            }
+            else -> {
+                val hGap = 8.dp
+                val vGap = 10.dp
+                val dotsHeight = 28.dp
+                val tileHeight = XrTokens.HomeIconCell + 8.dp
+                val columns =
+                    max(
+                        1,
+                        ((maxWidth + hGap) / (XrTokens.HomeIconCell + hGap)).toInt(),
+                    )
+                val rows =
+                    max(
+                        1,
+                        ((maxHeight - dotsHeight + vGap) / (tileHeight + vGap)).toInt(),
+                    )
+                val pageSize = (columns * rows).coerceAtLeast(1)
+                val pageCount = max(1, (filtered.size + pageSize - 1) / pageSize)
+                val safePage = pageIndex.coerceIn(0, pageCount - 1)
+                LaunchedEffect(pageCount) { onPageCountChange(pageCount) }
+                LaunchedEffect(safePage, pageIndex) {
+                    if (safePage != pageIndex) onPageIndexChange(safePage)
                 }
+                val pageApps =
+                    remember(filtered, safePage, pageSize) {
+                        filtered.drop(safePage * pageSize).take(pageSize)
+                    }
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(vGap),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        pageApps.chunked(columns).forEach { rowApps ->
+                            Row(
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(hGap, Alignment.CenterHorizontally),
+                            ) {
+                                rowApps.forEach { app ->
+                                    SpatialAppTile(
+                                        app = app,
+                                        pointerNx = pointerNx,
+                                        pointerNy = pointerNy,
+                                        rootWidth = rootWidth,
+                                        rootHeight = rootHeight,
+                                        onClick = { onLaunchApp(app) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HomePageDots(
+                        pageCount = pageCount,
+                        pageIndex = safePage,
+                        onPageIndexChange = onPageIndexChange,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomePageDots(
+    pageCount: Int,
+    pageIndex: Int,
+    onPageIndexChange: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier.height(28.dp).padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (pageCount <= 1) {
+            Spacer(Modifier.size(8.dp))
+        } else {
+            repeat(pageCount) { index ->
+                val selected = index == pageIndex
+                Box(
+                    modifier =
+                        Modifier
+                            .size(if (selected) 10.dp else 8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (selected) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                },
+                            )
+                            .clickable { onPageIndexChange(index) }
+                            .semantics { contentDescription = "Page ${index + 1}" },
+                )
+            }
         }
     }
 }

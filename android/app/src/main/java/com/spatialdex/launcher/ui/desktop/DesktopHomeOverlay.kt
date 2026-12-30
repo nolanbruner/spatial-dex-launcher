@@ -42,6 +42,10 @@ class DesktopHomeOverlay(
     var emptyBackdrop by mutableStateOf(false)
     var statusLine by mutableStateOf<String?>(null)
     var searchQuery by mutableStateOf("")
+    var onSearchQueryChange: (String) -> Unit = {}
+    var onSearchActivated: () -> Unit = {}
+    var pageIndex by mutableStateOf(0)
+    var pageCount by mutableStateOf(1)
     var appsFocused by mutableStateOf(false)
     var pointerNx by mutableStateOf(0.5f)
     var pointerNy by mutableStateOf(0.5f)
@@ -81,9 +85,15 @@ class DesktopHomeOverlay(
                             toolbarVisible = toolbarVisible || launcherVisible,
                             hideSystemPointer = true,
                             searchQuery = searchQuery,
-                            onSearchQueryChange = {
-                                searchQuery = it
+                            onSearchActivated = {
                                 appsFocused = true
+                                onSearchActivated()
+                            },
+                            pageIndex = pageIndex,
+                            onPageIndexChange = { pageIndex = it },
+                            onPageCountChange = { count ->
+                                pageCount = count.coerceAtLeast(1)
+                                if (pageIndex > pageCount - 1) pageIndex = pageCount - 1
                             },
                             appsFocused = appsFocused,
                             pointerNx = pointerNx,
@@ -121,6 +131,7 @@ class DesktopHomeOverlay(
         view.isFocusable = launcherVisible || toolbarVisible
         if (!launcherVisible) {
             appsFocused = false
+            pageIndex = 0
         }
     }
 
@@ -160,6 +171,10 @@ class DesktopHomeOverlay(
         ny: Float,
     ) {
         if (!consumesClick(nx, ny)) return
+        if (launcherVisible && hitRegions.hitsSearch(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))) {
+            appsFocused = true
+            onSearchActivated()
+        }
         val w = view.width.coerceAtLeast(1)
         val h = view.height.coerceAtLeast(1)
         val x = nx.coerceIn(0f, 1f) * w
@@ -180,6 +195,16 @@ class DesktopHomeOverlay(
         hScroll: Float,
     ) {
         if (!launcherVisible) return
+        val pageDelta =
+            when {
+                vScroll < -0.01f || hScroll > 0.01f -> 1
+                vScroll > 0.01f || hScroll < -0.01f -> -1
+                else -> 0
+            }
+        if (pageDelta != 0) {
+            pageIndex = (pageIndex + pageDelta).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            return
+        }
         val w = view.width.coerceAtLeast(1)
         val h = view.height.coerceAtLeast(1)
         val x = nx.coerceIn(0f, 1f) * w
@@ -256,8 +281,11 @@ class DesktopHomeOverlay(
             KeyEvent.KEYCODE_DEL -> {
                 if (searchQuery.isNotEmpty()) {
                     searchQuery = searchQuery.dropLast(1)
+                    pageIndex = 0
+                    onSearchQueryChange(searchQuery)
                 }
                 appsFocused = true
+                onSearchActivated()
                 return true
             }
             KeyEvent.KEYCODE_SEARCH, KeyEvent.KEYCODE_DPAD_CENTER -> {
@@ -268,7 +296,10 @@ class DesktopHomeOverlay(
         val ch = event.unicodeChar
         if (ch != 0 && !event.isCtrlPressed && !event.isAltPressed) {
             searchQuery += ch.toChar()
+            pageIndex = 0
+            onSearchQueryChange(searchQuery)
             appsFocused = true
+            onSearchActivated()
             return true
         }
         return false

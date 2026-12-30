@@ -14,6 +14,7 @@ data class NormalizedRect(
 
 data class DesktopHomeHitRegions(
     val header: NormalizedRect? = null,
+    val search: NormalizedRect? = null,
     val library: NormalizedRect? = null,
     val toolbar: NormalizedRect? = null,
 ) {
@@ -22,9 +23,15 @@ data class DesktopHomeHitRegions(
         ny: Float,
     ): Boolean =
         header?.contains(nx, ny) == true ||
+            search?.contains(nx, ny) == true ||
             library?.contains(nx, ny) == true ||
             toolbar?.contains(nx, ny) == true
 
+    fun hitsSearch(
+        nx: Float,
+        ny: Float,
+    ): Boolean = search?.contains(nx, ny) == true
+
     val isReady: Boolean
-        get() = header != null || library != null || toolbar != null
+        get() = header != null || search != null || library != null || toolbar != null
 }
