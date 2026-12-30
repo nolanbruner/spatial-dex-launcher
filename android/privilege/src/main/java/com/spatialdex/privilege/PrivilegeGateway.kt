@@ -58,8 +58,11 @@ class PrivilegeGateway {
         }
     }
 
+    // TODO: cleanup privilege recovery. After HDMI unplug the latest session
+    // logged ShizukuRemoteProcess dead and dropped to Unprivileged, which
+    // blocks the next elevated launch until Shizuku is restarted.
     fun refresh() {
-        _status.value =
+        val next =
             try {
                 if (!Shizuku.pingBinder()) {
                     PrivilegeStatus(
@@ -83,13 +86,19 @@ class PrivilegeGateway {
                     "Shizuku unavailable: ${t.message}",
                 )
             }
+        if (next != _status.value) {
+            Log.i(TAG, "privilege ${next.tier}: ${next.message}")
+        }
+        _status.value = next
     }
 
     fun requestShizukuPermission() {
         try {
-            if (Shizuku.pingBinder() &&
-                Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED
-            ) {
+            if (!Shizuku.pingBinder()) {
+                Log.w(TAG, "requestShizukuPermission skipped — Shizuku binder not running")
+                return
+            }
+            if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 Shizuku.requestPermission(REQ_SHIZUKU)
             }
         } catch (t: Throwable) {

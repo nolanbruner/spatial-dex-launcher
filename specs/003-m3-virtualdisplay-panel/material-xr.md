@@ -13,14 +13,15 @@ Reference: [M3 XR accessibility](https://m3.material.io/foundations/xr/design/ac
 | One-handed / recenter | Prominent **Recenter view**; trackpad is single-finger drag |
 | TalkBack | `semantics` / `contentDescription` on play + trackpad |
 
-## Spatial panels (next chrome pass)
+## Spatial panels (desktop home)
 
-Target the floating-orbiter look from Material XR / Android XR samples:
+Reference: [Material XR overview](https://m3.material.io/foundations/xr/design/overview)
 
-- Large corner radius (`XrTokens.PanelCorner`)
-- Translucent `surfaceContainer` panels over passthrough/skybox
-- Bottom pill navigation for Home / Feed / Library when multi-window lands
-- Do not require two-handed gestures; gaze/dwell and phone trackpad remain primary
+- Spatial panel, 32dp corners (`XrTokens.PanelCorner`)
+- Content grouped on `surfaceContainerHigh`
+- Bottom toolbar orbiter, 20dp offset (`XrTokens.OrbiterOffset`): Home / Apps / Recenter
+- ≥56dp targets, ≥14sp labels
+- VITURE uses Presentation + Filament, not the Android XR runtime
 
 ## Out of scope this branch
 

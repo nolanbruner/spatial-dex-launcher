@@ -22,9 +22,32 @@ object XrTokens {
     /** Minimum body text for passthrough legibility */
     val BodyMin: TextUnit = 14.sp
 
-    /** Spatial panel corner radius (orbiter / floating panel) */
-    val PanelCorner: Dp = 28.dp
+    /** Spatial panel corner radius — Material XR default is 32dp */
+    val PanelCorner: Dp = 32.dp
+
+    /** Gap between a spatial panel and its toolbar orbiter */
+    val OrbiterOffset: Dp = 20.dp
+
+    /** App icon on the desktop grid */
+    val AppIcon: Dp = 56.dp
 
     /** Preferred touch/dwell pad height — tall enough that chrome below doesn’t crowd it */
     val TrackpadHeight: Dp = 280.dp
+
+    /** Compact glasses search pill */
+    val SearchHeight: Dp = 56.dp
+    val SearchMaxWidth: Dp = 420.dp
+
+    /** Circular launcher icon on the glasses home */
+    val HomeIcon: Dp = 72.dp
+    val HomeIconCell: Dp = 112.dp
+
+    /** Compact bottom action pill */
+    val HomeAction: Dp = 56.dp
+
+    /** Glasses Presentation Compose density. Phone dpi makes 1920x1080 feel cramped. */
+    const val GlassesDensityDpi: Int = 240
+
+    /** Dim the spatial environment just enough for icon contrast */
+    const val HomeScrimAlpha: Float = 0.16f
 }

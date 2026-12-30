@@ -58,11 +58,17 @@ class ExternalPanelSurface private constructor(
             bufferWidth: Int = DEFAULT_BUFFER_WIDTH,
             bufferHeight: Int = DEFAULT_BUFFER_HEIGHT,
         ): ExternalPanelSurface {
+            val firstFrame = java.util.concurrent.atomic.AtomicBoolean(false)
             val surfaceTexture =
                 SurfaceTexture(0).also {
                     it.detachFromGLContext()
                     // Required for VirtualDisplay (ExoPlayer sets this itself).
                     it.setDefaultBufferSize(bufferWidth, bufferHeight)
+                    it.setOnFrameAvailableListener {
+                        if (firstFrame.compareAndSet(false, true)) {
+                            Log.i(TAG, "first OES frame ${bufferWidth}x$bufferHeight")
+                        }
+                    }
                 }
             val surface = Surface(surfaceTexture)
             val stream = Stream.Builder().stream(surfaceTexture).build(engine)

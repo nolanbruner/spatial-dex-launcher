@@ -1,5 +1,6 @@
 package com.spatialdex.launcher
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         FilamentInit.ensureLoaded()
         super.onCreate(savedInstanceState)
+        actionBar?.hide()
         spatialSession.attachActivity(this)
         spatialSession.start()
         setContent {
@@ -49,6 +51,18 @@ class MainActivity : ComponentActivity() {
                     ControllerScreen(viewModel)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        spatialSession.attachActivity(this)
+        spatialSession.start()
+        // USB attach can arrive while this task is already resumed; keep IMU
+        // and the glasses Presentation bound to this instance.
+        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            spatialSession.onResume()
         }
     }
 
@@ -79,34 +93,49 @@ class MainActivity : ComponentActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val captured = window.decorView.hasPointerCapture()
         if ((captured || isMouseEvent(event)) &&
-            spatialSession.onExternalMouseEvent(event, captured = captured)
+            spatialSession.shouldRoutePointerToGlasses()
         ) {
+            spatialSession.onExternalMouseEvent(event, captured = captured)
             return true
         }
         return super.dispatchGenericMotionEvent(event)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (isMouseEvent(event) && spatialSession.onExternalMouseEvent(event)) {
+        if (isMouseEvent(event) && spatialSession.shouldRoutePointerToGlasses()) {
+            spatialSession.onExternalMouseEvent(event)
             return true
         }
         return super.dispatchTouchEvent(event)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (isKeyboardEvent(event) && spatialSession.onExternalKeyEvent(event)) {
+        if (isKeyboardEvent(event) &&
+            spatialSession.shouldRoutePointerToGlasses() &&
+            spatialSession.onExternalKeyEvent(event)
+        ) {
             return true
         }
         return super.dispatchKeyEvent(event)
     }
 
-    private fun isMouseEvent(event: MotionEvent): Boolean =
-        event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+    // TODO: fix back button to undo changes, back navigate. System Back is not
+    // handled here, so a phone Back press backgrounds MainActivity even while
+    // the glasses desktop session is running.
+
+    private fun isMouseEvent(event: MotionEvent): Boolean {
+        if (event.device?.isVirtual == true ||
+            event.device?.name.equals("Virtual", ignoreCase = true)
+        ) {
+            return spatialSession.shouldRoutePointerToGlasses()
+        }
+        return event.isFromSource(InputDevice.SOURCE_MOUSE) ||
             event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
             (
                 event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) &&
                     event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
             )
+    }
 
     private fun isKeyboardEvent(event: KeyEvent): Boolean =
         event.isFromSource(InputDevice.SOURCE_KEYBOARD) ||

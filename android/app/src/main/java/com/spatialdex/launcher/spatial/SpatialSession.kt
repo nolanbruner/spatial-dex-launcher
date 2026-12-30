@@ -5,10 +5,12 @@ import android.app.Presentation
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
 import com.spatialdex.launcher.device.GlassesRepository
+import com.spatialdex.launcher.ui.HiddenPointerIcon
 import com.spatialdex.launcher.domain.PanelContentMode
 import com.spatialdex.launcher.domain.PanelGeometryMode
 import com.spatialdex.launcher.domain.ViewReferenceFrame
@@ -17,6 +19,7 @@ import com.spatialdex.privilege.InputInjector
 import com.spatialdex.privilege.LaunchableApp
 import com.spatialdex.privilege.MultiPanelManager
 import com.spatialdex.privilege.PrivilegeGateway
+import com.spatialdex.privilege.PrivilegeTier
 import android.view.MotionEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -65,6 +68,12 @@ class SpatialSession(
     private val _desktopLaunchHint = MutableStateFlow<String?>(null)
     val desktopLaunchHint: StateFlow<String?> = _desktopLaunchHint.asStateFlow()
 
+    private val _launcherApps = MutableStateFlow<List<LaunchableApp>>(emptyList())
+    val launcherApps: StateFlow<List<LaunchableApp>> = _launcherApps.asStateFlow()
+
+    private val _desktopHomeVisible = MutableStateFlow(true)
+    val desktopHomeVisible: StateFlow<Boolean> = _desktopHomeVisible.asStateFlow()
+
     fun clearDesktopLaunchHint() {
         _desktopLaunchHint.value = null
     }
@@ -83,21 +92,118 @@ class SpatialSession(
     private var mouseNy = 0.5f
     private var lastMouseAbsX = Float.NaN
     private var lastMouseAbsY = Float.NaN
+    private var lastPhonePointerWarpAt = 0L
+    private var loggedPhonePointerClamp = false
+    private var loggedPhonePointerParkFailed = false
+    private var phonePointerChromeHidden = false
+    private var lastBackAt = 0L
+    private var lastHandledMouseTime = -1L
+    private var lastHandledMouseAction = -1
+    private var lastHandledMouseX = Float.NaN
+    private var lastHandledMouseY = Float.NaN
     private var mouseDragged = false
     @Volatile private var loggedMouseEvent = false
     private var mouseMoveLogCount = 0
     private var started = false
+    private var privilegeWatchJob: kotlinx.coroutines.Job? = null
     private val desktopAttachTimeout =
         Runnable {
             if (_desktopLaunchHint.value?.startsWith("Opening") == true) {
                 _desktopLaunchHint.value =
                     "Panel attach timed out — Recenter, toggle 3D, or reconnect USB"
+                showDesktopHome()
             }
         }
 
     fun hasDesktopSession(): Boolean =
-        multiPanelManager.slots.value.isNotEmpty() ||
+        presentation?.isShowing == true ||
+            _desktopHomeVisible.value ||
+            multiPanelManager.slots.value.isNotEmpty() ||
             _panelContentMode.value == PanelContentMode.AppSurface
+
+    /** Mouse/keys drive the glasses desktop only while the HDMI Presentation is up. */
+    fun shouldRoutePointerToGlasses(): Boolean = presentation?.isShowing == true
+
+    private fun hasLivePanelContent(): Boolean =
+        multiPanelManager.slots.value.isNotEmpty() ||
+            _panelContentMode.value == PanelContentMode.AppSurface ||
+            _panelContentMode.value == PanelContentMode.Video2D ||
+            _panelContentMode.value == PanelContentMode.VideoOes
+
+    fun setLauncherApps(apps: List<LaunchableApp>) {
+        _launcherApps.value = apps
+        publishDesktopHome()
+    }
+
+    fun showDesktopHome() {
+        _desktopHomeVisible.value = true
+        publishDesktopHome()
+        val glasses = presentation as? GlassesPresentation
+        activity.runOnUiThread { glasses?.clearDesktopLibraryFocus() }
+        paintCursor(mouseNx, mouseNy, pressed = false)
+    }
+
+    fun showDesktopApps() {
+        showDesktopHome()
+        val glasses = presentation as? GlassesPresentation ?: return
+        activity.runOnUiThread { glasses.focusDesktopLibrary() }
+        Log.i(TAG, "showDesktopApps — focusing spatial library search")
+    }
+
+    fun hideDesktopHome() {
+        _desktopHomeVisible.value = false
+        publishDesktopHome()
+    }
+
+    fun closeDesktopHome() {
+        hideDesktopHome()
+        Log.i(TAG, "closeDesktopHome — hiding app launcher")
+    }
+
+    fun desktopViewLabel(): String =
+        when {
+            !_spatialMode.value -> "2D"
+            _debugFlatPanel.value -> "Flat"
+            else -> "3DoF"
+        }
+
+    fun cycleDesktopView() {
+        when {
+            !_spatialMode.value -> {
+                _spatialMode.value = true
+                _debugFlatPanel.value = false
+            }
+            !_debugFlatPanel.value -> _debugFlatPanel.value = true
+            else -> {
+                _debugFlatPanel.value = false
+                _spatialMode.value = false
+            }
+        }
+        Log.i(TAG, "cycleDesktopView -> ${desktopViewLabel()}")
+        restartPresentationKeepingContent()
+        publishDesktopHome()
+    }
+
+    private fun publishDesktopHome() {
+        val glasses = presentation as? GlassesPresentation ?: return
+        activity.runOnUiThread {
+            glasses.bindDesktopHome(
+                apps = _launcherApps.value,
+                visible = _desktopHomeVisible.value,
+                onLaunchApp = { app -> launchAppOnPanel(app) },
+                onHome = { showDesktopHome() },
+                onApps = { showDesktopApps() },
+                onRecenter = { recenter { repository.pose.value } },
+                onBack = { sendBack() },
+                onSwitchView = { cycleDesktopView() },
+                onCloseLauncher = { closeDesktopHome() },
+                viewLabel = desktopViewLabel(),
+                canCloseLauncher = true,
+                emptyBackdrop = !hasLivePanelContent(),
+                statusLine = _desktopLaunchHint.value,
+            )
+        }
+    }
 
     /**
      * Forward a Bluetooth / USB mouse event from the phone Activity onto the focused
@@ -105,10 +211,27 @@ class SpatialSession(
      * the VD (that teleports the cursor and feels like "losing" it).
      */
     fun onExternalMouseEvent(event: MotionEvent, captured: Boolean = false): Boolean {
+        if (!shouldRoutePointerToGlasses()) return false
         if (!hasDesktopSession()) return false
+        // Our phone-pointer park injects a Virtual mouse. Do not treat that as
+        // Bluetooth input — it was cancelling real clicks on the panel.
+        if (isInjectedPhonePointer(event)) return true
+        hidePhoneSystemPointer()
+        if (event.eventTime == lastHandledMouseTime &&
+            event.actionMasked == lastHandledMouseAction &&
+            event.x == lastHandledMouseX &&
+            event.y == lastHandledMouseY
+        ) {
+            return true
+        }
+        lastHandledMouseTime = event.eventTime
+        lastHandledMouseAction = event.actionMasked
+        lastHandledMouseX = event.x
+        lastHandledMouseY = event.y
         if (!captured &&
             !event.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER) &&
-            !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+            !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) &&
+            !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE)
         ) {
             return false
         }
@@ -131,26 +254,21 @@ class SpatialSession(
         var fromAbsoluteX = false
         var fromAbsoluteY = false
         if (moving) {
-            if (captured && relX == 0f && relY == 0f) {
-                relX = event.x
-                relY = event.y
-            } else if (!captured) {
-                // D06 mixes RELATIVE_Y with absolute X (or the reverse). Fill each
-                // zero axis from frame-to-frame absolute deltas independently.
-                if (relX == 0f && !lastMouseAbsX.isNaN()) {
-                    val dx = event.x - lastMouseAbsX
-                    if (dx != 0f) {
-                        relX = dx
-                        fromAbsoluteX = true
-                    }
-                }
-                if (relY == 0f && !lastMouseAbsY.isNaN()) {
-                    val dy = event.y - lastMouseAbsY
-                    if (dy != 0f) {
-                        relY = dy
-                        fromAbsoluteY = true
-                    }
-                }
+            if (captured) {
+                // Captured pointer reports unbounded relative deltas in x/y.
+                if (relX == 0f) relX = event.x
+                if (relY == 0f) relY = event.y
+            } else if (relX != 0f || relY != 0f) {
+                // Combo Bluetooth mice report usable relative axes even when the
+                // hidden system pointer is clamped to a display edge. Never mix
+                // absolute fallback onto the idle axis — that freeze looks like
+                // "the mouse is blocked".
+            } else {
+                val abs = absoluteMouseDelta(event)
+                relX = abs.first
+                relY = abs.second
+                fromAbsoluteX = relX != 0f
+                fromAbsoluteY = relY != 0f
             }
             if (relX == 0f && relY == 0f) {
                 val gx = event.getAxisValue(MotionEvent.AXIS_GESTURE_X_OFFSET)
@@ -163,14 +281,6 @@ class SpatialSession(
                 }
             }
         }
-        if (moving && mouseMoveLogCount < 6) {
-            mouseMoveLogCount++
-            Log.i(
-                TAG,
-                "mouse move #$mouseMoveLogCount x=${event.x} y=${event.y} " +
-                    "d=$relX,$relY nx=$mouseNx ny=$mouseNy",
-            )
-        }
         if (!captured &&
             (
                 moving ||
@@ -180,14 +290,24 @@ class SpatialSession(
         ) {
             lastMouseAbsX = event.x
             lastMouseAbsY = event.y
+            recenterPhonePointerIfClamped(event.x, event.y)
         }
         if (relX != 0f || relY != 0f) {
             // Absolute window deltas are in the receiving display's pixels (phone ~1080
             // or HDMI). Scale so travel covers the VirtualDisplay instead of crawling.
-            val gainX = if (fromAbsoluteX) 1.35f else 1f
-            val gainY = if (fromAbsoluteY) 1.35f else 1f
+            val gainX = if (fromAbsoluteX) 1.55f else 1.25f
+            val gainY = if (fromAbsoluteY) 1.55f else 1.25f
             mouseNx = (mouseNx + gainX * relX / deskW.toFloat()).coerceIn(0f, 1f)
             mouseNy = (mouseNy + gainY * relY / deskH.toFloat()).coerceIn(0f, 1f)
+        }
+        if (moving && mouseMoveLogCount < 12) {
+            mouseMoveLogCount++
+            Log.i(
+                TAG,
+                "mouse move #$mouseMoveLogCount action=${event.actionMasked} " +
+                    "x=${event.x} y=${event.y} d=$relX,$relY nx=$mouseNx ny=$mouseNy " +
+                    "captured=$captured",
+            )
         }
 
         when (event.actionMasked) {
@@ -198,7 +318,10 @@ class SpatialSession(
                 return true
             }
             MotionEvent.ACTION_HOVER_MOVE -> {
-                if (event.buttonState != 0 && mouseButtonDown) {
+                if (event.buttonState != 0 &&
+                    mouseButtonDown &&
+                    !overlayConsumesPointer(mouseNx, mouseNy)
+                ) {
                     beginMouseDragIfNeeded()
                     injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_MOVE)
                 } else {
@@ -218,7 +341,9 @@ class SpatialSession(
                     mouseButtonDown = true
                     mouseDragged = true
                     paintCursor(mouseNx, mouseNy, pressed = true)
-                    injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_DOWN)
+                    if (!overlayConsumesPointer(mouseNx, mouseNy)) {
+                        injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_DOWN)
+                    }
                     return true
                 }
                 beginMousePress()
@@ -235,18 +360,25 @@ class SpatialSession(
                     mouseButtonDown = false
                     mouseDragged = false
                     paintCursor(mouseNx, mouseNy, pressed = false)
-                    injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_UP)
+                    if (overlayConsumesPointer(mouseNx, mouseNy)) {
+                        tapAtCursor()
+                    } else {
+                        injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_UP)
+                    }
                     return true
                 }
                 endMousePress()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (event.buttonState != 0 && mouseButtonDown) {
+                if (event.buttonState != 0 &&
+                    mouseButtonDown &&
+                    !overlayConsumesPointer(mouseNx, mouseNy)
+                ) {
                     beginMouseDragIfNeeded()
                     injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_MOVE)
                 } else {
-                    moveCursorOverlay(mouseNx, mouseNy, pressed = false)
+                    moveCursorOverlay(mouseNx, mouseNy, pressed = mouseButtonDown)
                 }
                 return true
             }
@@ -257,9 +389,12 @@ class SpatialSession(
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
-                mouseButtonDown = false
-                mouseDragged = false
-                injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_CANCEL)
+                // A cancelled press is usually our phone-pointer warp, not the
+                // user aborting the click. Finish the click instead of sending
+                // CANCEL onto the VirtualDisplay.
+                if (mouseButtonDown) {
+                    endMousePress()
+                }
                 return true
             }
             else -> return false
@@ -267,6 +402,7 @@ class SpatialSession(
     }
 
     fun onExternalKeyEvent(event: KeyEvent): Boolean {
+        if (!shouldRoutePointerToGlasses()) return false
         if (!hasDesktopSession()) return false
         when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP,
@@ -275,41 +411,142 @@ class SpatialSession(
             KeyEvent.KEYCODE_POWER,
             -> return false
         }
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) sendBack()
+            return true
+        }
+        if (_desktopHomeVisible.value) {
+            val glasses = presentation as? GlassesPresentation
+            // Search typing stays on the spatial home instead of the hidden panel.
+            if (glasses?.handleDesktopHomeKey(event) == true) return true
+        }
         // Copy — framework recycles the original after dispatch.
         keyInjectQueue.trySend(KeyEvent(event))
         return true
     }
 
+    // TODO: fix back button to undo changes, back navigate. Phone KEYCODE_BACK
+    // currently falls through to Activity.onBackPressed and can leave the app.
+    // While the launcher is showing, Back is ignored instead of hiding the
+    // launcher or returning to the focused panel.
+    fun sendBack() {
+        if (_desktopHomeVisible.value) {
+            Log.i(TAG, "sendBack ignored — launcher is showing")
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastBackAt < 280L) return
+        lastBackAt = now
+        keyInjectQueue.trySend(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0))
+        keyInjectQueue.trySend(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
+        Log.i(TAG, "sendBack to focused panel")
+    }
+
     /**
-     * Hide the phone system pointer while Desktop is open.
-     * Do **not** request pointer capture — D06 logs
-     * `Cannot request pointer capture, device is not in MODE_POINTER` and then
-     * drops mouse events.
+     * Hide the phone system pointer while the glasses desktop is up.
+     * Do **not** request pointer capture — combo Bluetooth mice often are not
+     * MODE_POINTER, capture reports held, and hover/move events never arrive.
      */
     fun syncPointerCapture() {
         activity.runOnUiThread {
             val decor = activity.window?.decorView ?: return@runOnUiThread
             try {
-                decor.releasePointerCapture()
                 decor.setOnCapturedPointerListener(null)
+                decor.releasePointerCapture()
             } catch (_: Throwable) {
             }
-            val hide =
-                if (hasDesktopSession() && activityResumed) {
-                    android.view.PointerIcon.getSystemIcon(
-                        activity,
-                        android.view.PointerIcon.TYPE_NULL,
-                    )
-                } else {
-                    null
-                }
-            decor.pointerIcon = hide
-            presentation?.window?.decorView?.pointerIcon = hide
-            if (hide == null) {
+            val hide = shouldRoutePointerToGlasses() && hasDesktopSession() && activityResumed
+            applyPhonePointerChrome(hide)
+            HiddenPointerIcon.applyToTree(decor, hide)
+            HiddenPointerIcon.applyToTree(presentation?.window?.decorView, hide)
+            if (!hide) {
                 lastMouseAbsX = Float.NaN
                 lastMouseAbsY = Float.NaN
             }
         }
+    }
+
+    private fun hidePhoneSystemPointer() {
+        if (phonePointerChromeHidden) return
+        applyPhonePointerChrome(true)
+        val decor = activity.window?.decorView ?: return
+        HiddenPointerIcon.applyToTree(decor, true)
+        HiddenPointerIcon.applyToTree(presentation?.window?.decorView, true)
+    }
+
+    private fun isInjectedPhonePointer(event: MotionEvent): Boolean {
+        val name = event.device?.name.orEmpty()
+        return name.equals("Virtual", ignoreCase = true) ||
+            event.deviceId == -1 ||
+            event.device?.isVirtual == true
+    }
+
+    /**
+     * Keep the phone window fullscreen and pointer-null while glasses own the
+     * mouse. The OS pointer is bound to display 0; if it reaches the status or
+     * nav bar, SystemUI draws the cursor on the handset.
+     */
+    private fun applyPhonePointerChrome(hide: Boolean) {
+        val window = activity.window ?: return
+        if (hide) {
+            if (!phonePointerChromeHidden) {
+                window.applyImmersivePresentation()
+                phonePointerChromeHidden = true
+            }
+        } else if (phonePointerChromeHidden) {
+            window.restorePhoneSystemBars()
+            phonePointerChromeHidden = false
+        }
+    }
+
+    /**
+     * Android binds the Bluetooth pointer to the phone (1080×2340). When that
+     * pointer leaves the central band, warp it back so it never sits on the
+     * top or bottom edge of the handset. Never warp during a click — that
+     * cancels the Bluetooth button gesture.
+     */
+    private fun recenterPhonePointerIfClamped(x: Float, y: Float) {
+        if (mouseButtonDown) return
+        val (w, h) = phoneDisplaySize()
+        if (w <= 0 || h <= 0) return
+        val marginX = w * 0.18f
+        val marginY = h * 0.18f
+        val outsideSafeBand =
+            x <= marginX || y <= marginY || x >= w - marginX || y >= h - marginY
+        if (!outsideSafeBand) return
+        if (!loggedPhonePointerClamp) {
+            loggedPhonePointerClamp = true
+            Log.i(TAG, "phone pointer left safe band at $x,$y phone=${w}x$h — warping to center")
+        }
+        lastMouseAbsX = Float.NaN
+        lastMouseAbsY = Float.NaN
+        parkPhonePointer()
+    }
+
+    private fun parkPhonePointer() {
+        val (w, h) = phoneDisplaySize()
+        if (w <= 0 || h <= 0) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPhonePointerWarpAt < 24L) return
+        lastPhonePointerWarpAt = now
+        val cx = w / 2f
+        val cy = h / 2f
+        scope.launch(Dispatchers.IO) {
+            val warped = inputInjector.warpMouse(Display.DEFAULT_DISPLAY, cx, cy)
+            if (!warped && !loggedPhonePointerParkFailed) {
+                loggedPhonePointerParkFailed = true
+                Log.w(TAG, "phone pointer park failed — grant Shizuku to keep cursor off the handset")
+            }
+        }
+    }
+
+    private fun phoneDisplaySize(): Pair<Int, Int> {
+        val metrics = activity.resources.displayMetrics
+        val w = metrics.widthPixels
+        val h = metrics.heightPixels
+        if (w > 0 && h > 0) return w to h
+        val decor = activity.window?.decorView
+        return (decor?.width ?: 0) to (decor?.height ?: 0)
     }
 
     fun attachActivity(host: Activity) {
@@ -337,10 +574,23 @@ class SpatialSession(
                 }
             }
             .launchIn(scope)
+        _desktopLaunchHint
+            .onEach { publishDesktopHome() }
+            .launchIn(scope)
+        privilegeWatchJob?.cancel()
+        privilegeWatchJob =
+            scope.launch {
+                while (started) {
+                    privilegeGateway.refresh()
+                    delay(2_000)
+                }
+            }
     }
 
     fun stop() {
         started = false
+        privilegeWatchJob?.cancel()
+        privilegeWatchJob = null
         multiPanelManager.releaseAll()
         syncPointerCapture()
         privilegeGateway.stop()
@@ -354,11 +604,10 @@ class SpatialSession(
     fun onResume() {
         activityResumed = true
         repository.start()
-        if (imuPausedForActivity) {
-            repository.resumeImuForActivity()
-            imuPausedForActivity = false
-        }
+        repository.resumeImuForActivity()
+        imuPausedForActivity = false
         refreshDisplay()
+        privilegeGateway.refresh()
         syncPointerCapture()
         val conn = repository.connection.value
         if (conn.isReady && conn.displayAvailable) {
@@ -385,11 +634,15 @@ class SpatialSession(
         // Launching Settings on the VD can briefly pause the Activity; tearing down
         // here kills head tracking and the desktop panel.
         val glassesUp = presentation?.isShowing == true
-        if (!glassesUp) {
+        val glassesAttached =
+            repository.connection.value.usbAttached ||
+                repository.connection.value.sdkHandleAlive ||
+                repository.connection.value.isReady
+        if (!glassesUp && !glassesAttached) {
             repository.pauseImuForActivity()
             imuPausedForActivity = true
         } else {
-            Log.i(TAG, "onPause with Presentation still showing — keeping IMU + panel slots")
+            Log.i(TAG, "onPause keeping IMU (presentation=$glassesUp attached=$glassesAttached)")
         }
     }
 
@@ -438,7 +691,26 @@ class SpatialSession(
                         "finishing=${activity.isFinishing} destroyed=${activity.isDestroyed}",
                 )
                 _desktopLaunchHint.value = "Glasses display not ready — reconnect USB / cancel DeX"
+                showDesktopHome()
                 refreshDisplay()
+                return@runOnUiThread
+            }
+            privilegeGateway.refresh()
+            if (!privilegeGateway.isElevated()) {
+                val privilege = privilegeGateway.status.value
+                _desktopLaunchHint.value =
+                    when (privilege.tier) {
+                        PrivilegeTier.ShizukuDenied ->
+                            "Grant Shizuku on the phone to launch ${app.label}"
+                        else ->
+                            "Start Shizuku, then grant permission to launch ${app.label}"
+                    }
+                showDesktopHome()
+                privilegeGateway.requestShizukuPermission()
+                Log.w(
+                    TAG,
+                    "launchAppOnPanel blocked — ${privilege.tier} ${privilege.message} (${app.label})",
+                )
                 return@runOnUiThread
             }
             mainHandler.removeCallbacks(desktopAttachTimeout)
@@ -448,7 +720,18 @@ class SpatialSession(
             glasses.activateAppSurface(
                 onAttach = { surface ->
                     bindAppSurfaceSlot(slotId, surface) {
-                        multiPanelManager.launchOn(slotId, app)
+                        val launched = multiPanelManager.launchOn(slotId, app)
+                        if (launched) {
+                            hideDesktopHome()
+                        } else {
+                            val detail =
+                                multiPanelManager.slots.value
+                                    .firstOrNull { it.id == slotId }
+                                    ?.errorMessage
+                                    ?: "Launch failed"
+                            _desktopLaunchHint.value = detail
+                            showDesktopHome()
+                        }
                     }
                 },
                 onDetach = {
@@ -519,6 +802,7 @@ class SpatialSession(
                 val detail = multiPanelManager.lastOpenError ?: "max slots or VirtualDisplay failed"
                 _desktopLaunchHint.value = "Panel slot failed: $detail"
                 Log.e(TAG, "bindAppSurfaceSlot failed: $detail")
+                showDesktopHome()
                 return@runOnUiThread
             }
             multiPanelManager.focus(slotId)
@@ -528,7 +812,12 @@ class SpatialSession(
                 multiPanelManager.slots.value
                     .firstOrNull { it.id == slotId }
                     ?.errorMessage
-            _desktopLaunchHint.value = slotErr
+            if (slotErr != null) {
+                _desktopLaunchHint.value = slotErr
+                showDesktopHome()
+            } else if (_desktopLaunchHint.value?.startsWith("Opening") == true) {
+                _desktopLaunchHint.value = null
+            }
             syncPointerCapture()
             // Ensure pose stream is alive after elevated launch / brief Activity pauses.
             if (imuPausedForActivity || repository.pose.value.source ==
@@ -650,6 +939,7 @@ class SpatialSession(
     private fun beginMouseDragIfNeeded() {
         if (mouseDragged) return
         mouseDragged = true
+        if (overlayConsumesPointer(mouseNx, mouseNy)) return
         injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_DOWN)
     }
 
@@ -658,7 +948,7 @@ class SpatialSession(
         mouseButtonDown = false
         val dragged = mouseDragged
         mouseDragged = false
-        if (dragged) {
+        if (dragged && !overlayConsumesPointer(mouseNx, mouseNy)) {
             paintCursor(mouseNx, mouseNy, pressed = false)
             injectTrackpad(mouseNx, mouseNy, MotionEvent.ACTION_UP)
         } else {
@@ -672,6 +962,34 @@ class SpatialSession(
         paintCursor(nx, ny, pressed)
         trackpadInjectQueue.trySend(TrackpadInject(nx, ny, action))
         return true
+    }
+
+    /**
+     * Frame-to-frame absolute deltas. Combo mice clamp the hidden pointer to the
+     * phone (1080×2340) or HDMI (1920×1080), so a stuck edge coordinate must not
+     * be treated as "no motion mixed with a live axis".
+     */
+    private fun absoluteMouseDelta(event: MotionEvent): Pair<Float, Float> {
+        if (lastMouseAbsX.isNaN() || lastMouseAbsY.isNaN()) return 0f to 0f
+        var dx = event.x - lastMouseAbsX
+        var dy = event.y - lastMouseAbsY
+        // Phone vs HDMI windows report different absolute spaces.
+        if (kotlin.math.abs(dx) > 400f || kotlin.math.abs(dy) > 400f) {
+            return 0f to 0f
+        }
+        if (dx == 0f && absAxisClamped(event.x) && absAxisClamped(lastMouseAbsX)) {
+            dx = 0f
+        }
+        if (dy == 0f && absAxisClamped(event.y) && absAxisClamped(lastMouseAbsY)) {
+            dy = 0f
+        }
+        return dx to dy
+    }
+
+    private fun absAxisClamped(value: Float): Boolean {
+        if (value <= 1.5f) return true
+        val edges = floatArrayOf(1079f, 1080f, 1919f, 1920f, 2339f, 2340f)
+        return edges.any { kotlin.math.abs(value - it) <= 1.5f }
     }
 
     private fun enqueueHover(nx: Float, ny: Float) {
@@ -710,10 +1028,17 @@ class SpatialSession(
         val nx = mouseNx
         val ny = mouseNy
         paintCursor(nx, ny, pressed = true)
-        // Drop stale hover so click isn't racing a late HOVER_MOVE.
         hoverDirty = false
-        trackpadInjectQueue.trySend(TrackpadInject(nx, ny, ACTION_TAP))
-        Log.i(TAG, "tapAtCursor uv=$nx,$ny")
+        val glasses = presentation as? GlassesPresentation
+        if (_desktopHomeVisible.value || glasses?.desktopOverlayConsumesClick(nx, ny) == true) {
+            activity.runOnUiThread {
+                glasses?.clickDesktopHome(nx, ny)
+            }
+            Log.i(TAG, "tapDesktopHome uv=$nx,$ny")
+        } else {
+            trackpadInjectQueue.trySend(TrackpadInject(nx, ny, ACTION_TAP))
+            Log.i(TAG, "tapAtCursor uv=$nx,$ny")
+        }
         mainHandler.postDelayed({ paintCursor(nx, ny, pressed = false) }, 80)
         return true
     }
@@ -727,6 +1052,16 @@ class SpatialSession(
 
     /** Two-finger scroll at the current cursor. */
     fun scrollAtCursor(vScroll: Float, hScroll: Float): Boolean {
+        if (_desktopHomeVisible.value) {
+            val glasses = presentation as? GlassesPresentation
+            activity.runOnUiThread {
+                glasses?.scrollDesktopHome(mouseNx, mouseNy, vScroll, hScroll)
+            }
+            return true
+        }
+        if (overlayConsumesPointer(mouseNx, mouseNy)) {
+            return true
+        }
         trackpadInjectQueue.trySend(
             TrackpadInject(mouseNx, mouseNy, ACTION_SCROLL, vScroll, hScroll),
         )
@@ -738,11 +1073,14 @@ class SpatialSession(
         mouseNy = ny
         _cursorUv.value = nx to ny
         val desktopActive =
-            _panelContentMode.value == PanelContentMode.AppSurface ||
+            _desktopHomeVisible.value ||
+                _panelContentMode.value == PanelContentMode.AppSurface ||
                 multiPanelManager.slots.value.isNotEmpty()
         // 3D Filament draws a panel-UV cursor; 2D uses the HDMI overlay View.
         activity.runOnUiThread {
-            (presentation as? GlassesPresentation)?.setCursor(
+            val glasses = presentation as? GlassesPresentation
+            glasses?.hoverDesktopHome(nx, ny)
+            glasses?.setCursor(
                 nx,
                 ny,
                 desktopActive,
@@ -751,23 +1089,19 @@ class SpatialSession(
         }
     }
 
+    private fun overlayConsumesPointer(nx: Float, ny: Float): Boolean {
+        if (_desktopHomeVisible.value) return true
+        val glasses = presentation as? GlassesPresentation ?: return false
+        return glasses.desktopOverlayConsumesClick(nx, ny)
+    }
+
     fun setSpatialMode(enabled: Boolean) {
         if (_spatialMode.value == enabled) return
-        val hadDesktop = multiPanelManager.slots.value.isNotEmpty()
-        if (hadDesktop) {
-            // Destroying the VD while Settings/etc. is on it crashes with
-            // InvalidDisplayException — refuse mode flip until panels are closed.
-            _desktopLaunchHint.value =
-                "Close desktop apps before switching 3D/2D (avoids Settings crash)"
-            Log.w(TAG, "setSpatialMode blocked — ${multiPanelManager.slots.value.size} panel(s) open")
-            return
-        }
         _spatialMode.value = enabled
+        if (!enabled) _debugFlatPanel.value = false
         Log.i(TAG, "spatialMode=$enabled")
-        panelVideoPlayer.pause()
-        panelVideoPlayer.detachSurfaceBlocking()
-        _panelContentMode.value = PanelContentMode.PlaceholderSolid
-        restartPresentation()
+        restartPresentationKeepingContent()
+        publishDesktopHome()
     }
 
     fun clearResumeVideoHint() {
@@ -778,18 +1112,38 @@ class SpatialSession(
         if (_debugFlatPanel.value) PanelGeometryMode.FlatDebug else PanelGeometryMode.Curved
 
     fun setDebugFlatPanel(enabled: Boolean) {
-        if (_debugFlatPanel.value == enabled) return
+        if (_debugFlatPanel.value == enabled && (!enabled || _spatialMode.value)) return
         _debugFlatPanel.value = enabled
-        Log.i(TAG, "debugFlatPanel=$enabled")
-        panelVideoPlayer.pause()
-        panelVideoPlayer.detachSurfaceBlocking()
-        _panelContentMode.value = PanelContentMode.PlaceholderSolid
+        if (enabled) _spatialMode.value = true
+        Log.i(TAG, "debugFlatPanel=$enabled spatialMode=${_spatialMode.value}")
+        restartPresentationKeepingContent()
+        publishDesktopHome()
+    }
+
+    /** Rebuild HDMI Presentation without releasing live VirtualDisplays. */
+    private fun restartPresentationKeepingContent() {
+        val keepApp = multiPanelManager.slots.value.isNotEmpty()
+        val keepVideo =
+            !keepApp &&
+                (presentation as? GlassesPresentation)?.wasVideoPanelActive() == true
+        if (keepVideo) {
+            videoActiveBeforePause = true
+        } else if (!keepApp) {
+            videoActiveBeforePause = false
+        }
+        if (!keepApp && !keepVideo) {
+            panelVideoPlayer.pause()
+            panelVideoPlayer.detachSurfaceBlocking()
+            _panelContentMode.value = PanelContentMode.PlaceholderSolid
+        }
         restartPresentation()
     }
 
     private fun restartPresentation() {
         activity.runOnUiThread {
-            dismissPresentation()
+            // Keep VirtualDisplays alive — destroying them while Settings/Chrome
+            // is on the panel crashes with InvalidDisplayException.
+            dismissPresentation(releaseSlots = false)
             val conn = repository.connection.value
             if (canPresent() && conn.isReady && conn.displayAvailable) {
                 showPresentation()
@@ -854,8 +1208,15 @@ class SpatialSession(
                 key = { ev -> onExternalKeyEvent(ev) },
             )
             Log.i(TAG, "Presentation.show ok 3D=${_spatialMode.value}")
+            loggedMouseEvent = false
+            mouseMoveLogCount = 0
+            lastMouseAbsX = Float.NaN
+            lastMouseAbsY = Float.NaN
             syncPointerCapture()
-            if (videoActiveBeforePause) {
+            publishDesktopHome()
+            if (multiPanelManager.slots.value.isNotEmpty()) {
+                activateAppPanel()
+            } else if (videoActiveBeforePause) {
                 (pres as GlassesPresentation).activatePanelVideo()
             }
         } catch (t: Throwable) {

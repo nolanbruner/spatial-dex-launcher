@@ -13,6 +13,7 @@ import android.view.SurfaceView
 import android.opengl.Matrix
 import com.google.android.filament.Box
 import com.google.android.filament.Camera
+import com.google.android.filament.ColorGrading
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
 import com.google.android.filament.IndexBuffer
@@ -39,8 +40,11 @@ import com.spatialdex.launcher.domain.ViewReferenceFrame
 import com.spatialdex.launcher.media.PanelVideoPlayer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * Filament 3DoF scene on a [SurfaceView]. Does not use [com.google.android.filament.utils.ModelViewer]
@@ -65,11 +69,16 @@ class FilamentScene(
         engine.createCamera(engine.entityManager.create()).apply {
             setExposure(16f, 1 / 125f, 100f)
         }
+    private val linearColorGrading: ColorGrading =
+        ColorGrading.Builder()
+            .toneMapping(ColorGrading.ToneMapping.LINEAR)
+            .build(engine)
     val view: View =
         engine.createView().apply {
             scene = this@FilamentScene.scene
             camera = this@FilamentScene.camera
-            isPostProcessingEnabled = false
+            isPostProcessingEnabled = true
+            setColorGrading(linearColorGrading)
             bloomOptions = bloomOptions.apply { enabled = false }
         }
 
@@ -117,12 +126,13 @@ class FilamentScene(
     private var panelHalfH = 0f
     private var panelFlatHalfW = 1.6f
     private var panelFlatZ = -2.0f
+    private var viewportAspect = 16f / 9f
 
     init {
         // Bright sky so a live Filament swap chain is obvious on glasses (not pure black).
-        scene.skybox = Skybox.Builder().color(0.35f, 0.55f, 0.85f, 1f).build(engine)
+        scene.skybox = Skybox.Builder().color(0.06f, 0.07f, 0.09f, 1f).build(engine)
         // Slightly wider than 45° so the cylindrical panel reads as one screen, not two facets.
-        camera.setLensProjection(58.0, 16.0 / 9.0, 0.1, 50.0)
+        camera.setLensProjection(VERTICAL_FOV_DEG, 16.0 / 9.0, 0.1, 50.0)
         remountPanelGeometry(mirrorU = true)
         loadVideoMaterial()
         buildCursorRenderable()
@@ -143,6 +153,97 @@ class FilamentScene(
         cursorNy = normalizedY.coerceIn(0f, 1f)
         cursorVisible = show
         cursorPressed = pressed
+    }
+
+    /**
+     * HDMI screen UV → VirtualDisplay UV. The curved 3DoF panel does not fill the
+     * vertical FOV, so a panel-UV cursor cannot reach the glasses screen bottom.
+     * Returns null when the view ray misses the panel (margins around the desktop).
+     */
+    fun screenUvToPanelUv(
+        screenNx: Float,
+        screenNy: Float,
+    ): Pair<Float, Float>? {
+        val pose = HeadPoseCamera.viewPose(poseProvider(), viewReference())
+        val aspect = viewportAspect.toDouble().coerceAtLeast(0.1)
+        val tanHalfV = tan(Math.toRadians(VERTICAL_FOV_DEG) / 2.0)
+        val tanHalfH = tanHalfV * aspect
+        val ndcX = screenNx.coerceIn(0f, 1f) * 2.0 - 1.0
+        val ndcY = 1.0 - screenNy.coerceIn(0f, 1f) * 2.0
+        val rx = pose.fy * pose.uz - pose.fz * pose.uy
+        val ry = pose.fz * pose.ux - pose.fx * pose.uz
+        val rz = pose.fx * pose.uy - pose.fy * pose.ux
+        val rLen = sqrt(rx * rx + ry * ry + rz * rz).coerceAtLeast(1e-6)
+        val dirX = pose.fx + (rx / rLen) * ndcX * tanHalfH + pose.ux * ndcY * tanHalfV
+        val dirY = pose.fy + (ry / rLen) * ndcX * tanHalfH + pose.uy * ndcY * tanHalfV
+        val dirZ = pose.fz + (rz / rLen) * ndcX * tanHalfH + pose.uz * ndcY * tanHalfV
+        val dLen = sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ).coerceAtLeast(1e-6)
+        val dx = dirX / dLen
+        val dy = dirY / dLen
+        val dz = dirZ / dLen
+        return when (panelGeometryMode) {
+            PanelGeometryMode.Curved ->
+                hitCurvedPanel(pose.ex, pose.ey, pose.ez, dx, dy, dz)
+            PanelGeometryMode.FlatDebug ->
+                hitFlatPanel(pose.ex, pose.ey, pose.ez, dx, dy, dz)
+        }
+    }
+
+    private fun hitCurvedPanel(
+        ox: Double,
+        oy: Double,
+        oz: Double,
+        dx: Double,
+        dy: Double,
+        dz: Double,
+    ): Pair<Float, Float>? {
+        val radius = panelRadius.toDouble()
+        val a = dx * dx + dz * dz
+        if (a < 1e-10) return null
+        val b = 2.0 * (ox * dx + oz * dz)
+        val c = ox * ox + oz * oz - radius * radius
+        val disc = b * b - 4.0 * a * c
+        if (disc < 0.0) return null
+        val sqrtDisc = sqrt(disc)
+        val t0 = (-b - sqrtDisc) / (2.0 * a)
+        val t1 = (-b + sqrtDisc) / (2.0 * a)
+        val t = listOf(t0, t1).filter { it > 0.05 }.minOrNull() ?: return null
+        val hx = ox + t * dx
+        val hy = oy + t * dy
+        val hz = oz + t * dz
+        if (hz >= 0.0) return null
+        val angle = atan2(hx, -hz)
+        val halfAngle = panelHalfAngle.toDouble()
+        if (kotlin.math.abs(angle) > halfAngle + 1e-4) return null
+        val halfH = panelHalfH.toDouble()
+        if (hy < -halfH || hy > halfH) return null
+        val meshU = ((angle + halfAngle) / panelCentralAngle.toDouble()).toFloat().coerceIn(0f, 1f)
+        val nx = if (mirrorPanelU) 1f - meshU else meshU
+        val meshV = ((hy + halfH) / (2.0 * halfH)).toFloat().coerceIn(0f, 1f)
+        val ny = 1f - meshV
+        return nx to ny
+    }
+
+    private fun hitFlatPanel(
+        ox: Double,
+        oy: Double,
+        oz: Double,
+        dx: Double,
+        dy: Double,
+        dz: Double,
+    ): Pair<Float, Float>? {
+        if (kotlin.math.abs(dz) < 1e-8) return null
+        val t = (panelFlatZ.toDouble() - oz) / dz
+        if (t <= 0.05) return null
+        val hx = ox + t * dx
+        val hy = oy + t * dy
+        val halfW = panelFlatHalfW.toDouble()
+        val halfH = panelHalfH.toDouble()
+        if (hx < -halfW || hx > halfW || hy < -halfH || hy > halfH) return null
+        val meshU = ((hx + halfW) / (2.0 * halfW)).toFloat().coerceIn(0f, 1f)
+        val nx = if (mirrorPanelU) 1f - meshU else meshU
+        val meshV = ((hy + halfH) / (2.0 * halfH)).toFloat().coerceIn(0f, 1f)
+        return nx to (1f - meshV)
     }
 
     private fun remountPanelGeometry(mirrorU: Boolean) {
@@ -195,8 +296,32 @@ class FilamentScene(
     fun onSurfaceResize(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         val aspect = width.toDouble() / height.toDouble()
-        camera.setLensProjection(58.0, aspect, 0.1, 50.0)
+        camera.setLensProjection(VERTICAL_FOV_DEG, aspect, 0.1, 50.0)
         view.viewport = Viewport(0, 0, width, height)
+        val nextAspect = aspect.toFloat()
+        if (panelGeometryMode == PanelGeometryMode.FlatDebug &&
+            kotlin.math.abs(nextAspect - viewportAspect) > 0.01f
+        ) {
+            viewportAspect = nextAspect
+            remountPanelGeometry(mirrorPanelU)
+            restorePanelMaterialAfterRemount()
+        } else {
+            viewportAspect = nextAspect
+        }
+    }
+
+    private fun restorePanelMaterialAfterRemount() {
+        val rm = engine.renderableManager
+        val instance = rm.getInstance(panelEntity)
+        if (instance == 0) return
+        val mat =
+            when (panelContentMode) {
+                PanelContentMode.AppSurface,
+                PanelContentMode.VideoOes,
+                -> videoMaterialInstance
+                else -> placeholderMaterial
+            } ?: return
+        rm.setMaterialInstanceAt(instance, 0, mat)
     }
 
     fun onFrame(frameTimeNanos: Long) {
@@ -432,9 +557,11 @@ class FilamentScene(
 
     /** Single front-facing quad for A/B debug (same UV convention as curved). */
     private fun buildFlatPanel(mirrorU: Boolean = true) {
-        val halfW = 1.6f
-        val halfH = halfW * 9f / 16f
-        val z = -2.0f
+        // Fill the camera frustum so Flat desktop UV 0–1 covers the HDMI view.
+        val dist = 2.0f
+        val halfH = (dist * kotlin.math.tan(Math.toRadians(58.0) / 2.0)).toFloat()
+        val halfW = halfH * viewportAspect
+        val z = -dist
         panelFlatHalfW = halfW
         panelHalfH = halfH
         panelFlatZ = z
@@ -534,8 +661,8 @@ class FilamentScene(
             checkNotNull(
                 ubershaderProvider.createMaterialInstance(materialKey, intArrayOf(), "panel", ""),
             ) { "UbershaderProvider failed to create panel material" }
-        mat.setParameter("baseColorFactor", 0.15f, 0.55f, 1.0f, 1.0f)
-        mat.setParameter("emissiveFactor", 0.35f, 0.55f, 1.0f)
+        mat.setParameter("baseColorFactor", 0.07f, 0.08f, 0.10f, 1.0f)
+        mat.setParameter("emissiveFactor", 0.04f, 0.05f, 0.07f)
         placeholderMaterial = mat
         RenderableManager.Builder(1)
             .boundingBox(bounds)
@@ -796,6 +923,10 @@ class FilamentScene(
         }
     }
 
+    // TODO: cleanup Filament teardown on HDMI unplug. Latest logs panic with
+    // "destroying material base_unlit_opaque but 1 instances still alive"
+    // because placeholder/cursor renderables still hold Ubershader instances
+    // when destroyMaterials() runs.
     fun destroy() {
         if (destroyed) return
         destroyed = true
@@ -805,6 +936,7 @@ class FilamentScene(
             scene.removeEntity(cursorEntity)
             cursorInScene = false
         }
+        scene.removeEntity(panelEntity)
         cursorMaterial?.let { engine.destroyMaterialInstance(it) }
         cursorMaterial = null
         cursorVertexBuffer?.let { engine.destroyVertexBuffer(it) }
@@ -818,15 +950,15 @@ class FilamentScene(
         videoMaterialInstance = null
         videoMaterial?.let { engine.destroyMaterial(it) }
         videoMaterial = null
-        releaseSwapChain()
-        scene.removeEntity(panelEntity)
         placeholderMaterial?.let { engine.destroyMaterialInstance(it) }
         placeholderMaterial = null
         EntityManager.get().destroy(panelEntity)
+        releaseSwapChain()
         ubershaderProvider.destroyMaterials()
         ubershaderProvider.destroy()
         engine.destroyRenderer(renderer)
         engine.destroyView(view)
+        engine.destroyColorGrading(linearColorGrading)
         engine.destroyScene(scene)
         engine.destroyCameraComponent(camera.entity)
         EntityManager.get().destroy(camera.entity)
@@ -854,6 +986,7 @@ class FilamentScene(
 
     companion object {
         private const val TAG = "FilamentScene"
+        private const val VERTICAL_FOV_DEG = 58.0
 
         init {
             // Runs before any instance property initializers (Engine.create()).
